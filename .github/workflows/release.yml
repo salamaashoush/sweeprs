@@ -97,3 +97,65 @@ jobs:
           files: artifacts/*
           draft: false
           prerelease: false
+
+      - name: Update Homebrew tap
+        if: env.HOMEBREW_TAP_DEPLOY_KEY != ''
+        env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || format('{0}/homebrew-tap', github.repository_owner) }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          SHA_MAC_ARM=$(sha256sum "artifacts/sweeprs-${TAG}-aarch64-apple-darwin.tar.gz" | awk '{print $1}')
+          SHA_LIN_ARM=$(sha256sum "artifacts/sweeprs-${TAG}-aarch64-unknown-linux-gnu.tar.gz" | awk '{print $1}')
+          SHA_LIN_X64=$(sha256sum "artifacts/sweeprs-${TAG}-x86_64-unknown-linux-gnu.tar.gz" | awk '{print $1}')
+
+          KEY_FILE=$(mktemp)
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          export GIT_SSH_COMMAND="ssh -i $KEY_FILE -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+
+          git clone "git@github.com:${HOMEBREW_TAP_REPO}.git" tap
+          mkdir -p tap/Formula
+          cat > tap/Formula/sweeprs.rb <<EOF
+          class Sweeprs < Formula
+            desc "Fast disk cleanup TUI written in Rust"
+            homepage "https://github.com/${REPO}"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/${REPO}/releases/download/${TAG}/sweeprs-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_ARM}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/${REPO}/releases/download/${TAG}/sweeprs-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LIN_ARM}"
+              else
+                url "https://github.com/${REPO}/releases/download/${TAG}/sweeprs-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LIN_X64}"
+              end
+            end
+
+            def install
+              bin.install "sweeprs"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/sweeprs --version")
+            end
+          end
+          EOF
+
+          cd tap
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Formula/sweeprs.rb
+          git diff --cached --quiet || (git commit -m "sweeprs ${TAG}" && git push origin HEAD)
