@@ -24,6 +24,8 @@ jobs:
             runner: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-latest
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
 
     steps:
       - uses: actions/checkout@v4
@@ -48,7 +50,11 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && 'aarch64-linux-gnu-gcc' || '' }}
 
       - name: Package
-        run: tar -czf sweeprs-${{ github.ref_name }}-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release sweeprs
+        shell: bash
+        run: |
+          binary=sweeprs
+          [ "$RUNNER_OS" = "Windows" ] && binary=sweeprs.exe
+          tar -czf "sweeprs-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" "$binary"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
