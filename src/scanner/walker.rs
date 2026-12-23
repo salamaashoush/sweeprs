@@ -1,35 +1,10 @@
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::time::SystemTime;
 
-use rustc_hash::FxHashMap;
+use rayon::prelude::*;
 
-/// Sizes measured during the current scan.
-///
-/// Several rules legitimately look at the same directory -- a stale project's
-/// `node_modules` is also an installed-dependency tree and also a gitignored
-/// path -- and walking a dense tree three times is the single largest avoidable
-/// cost in a scan. Cleared by `reset_size_cache` at the start of every scan so a
-/// long-lived process (the monitor daemon) never reports pre-clean sizes.
-static SIZE_CACHE: RwLock<Option<FxHashMap<PathBuf, (u64, usize)>>> = RwLock::new(None);
-
-/// Start a fresh measurement generation. Call once per scan.
-pub fn reset_size_cache() {
-    if let Ok(mut cache) = SIZE_CACHE.write() {
-        *cache = Some(FxHashMap::default());
-    }
-}
-
-fn cached(path: &Path) -> Option<(u64, usize)> {
-    SIZE_CACHE.read().ok()?.as_ref()?.get(path).copied()
-}
-
-fn remember(path: &Path, measured: (u64, usize)) {
-    if let Ok(mut cache) = SIZE_CACHE.write()
-        && let Some(cache) = cache.as_mut()
-    {
-        cache.insert(path.to_path_buf(), measured);
-    }
-}
+use super::disk_map::{Activity, DiskMap};
+use crate::sys::{self, Kind, Sharing, Stat};
 
 /// The paths directly in `dir`, or none if it cannot be read.
 pub fn children(dir: &Path) -> Vec<PathBuf> {
@@ -61,7 +36,7 @@ pub fn subdirs(dir: &Path) -> Vec<PathBuf> {
 /// report two different things depending on whether the entry was a file or a
 /// directory.
 pub fn file_size(path: &Path) -> u64 {
-    crate::sys::stat(path).map_or(0, |s| s.allocated)
+    sys::stat(path).map_or(0, |s| s.allocated)
 }
 
 /// What deleting `path` would free, in allocated bytes.
@@ -73,23 +48,93 @@ pub fn dir_size(path: &Path) -> u64 {
 ///
 /// Used after a delete, where the whole point is to see what is left on disk.
 pub fn dir_size_uncached(path: &Path) -> u64 {
-    super::tree::measure(path, false).0
+    super::tree::measure(path, false).size
 }
 
 /// What deleting `path` would free, and how many entries it holds directly.
-///
-/// Within a scan each path is measured once; across scans, unchanged large
-/// directories are read from the listings remembered last time.
 pub fn dir_size_and_count(path: &Path) -> (u64, usize) {
-    if let Some(measured) = cached(path) {
-        return measured;
-    }
-    let measured = super::tree::measure(path, true);
-    remember(path, measured);
-    measured
+    let measure = || super::tree::measure(path, true);
+    let measured = match super::disk_map::current() {
+        Some(map) => map.measured(path, measure),
+        None => measure(),
+    };
+    (measured.size, measured.entries)
 }
 
-/// Keep what this scan listed for the next one.
-pub fn persist_listings() {
-    super::tree::persist();
+/// When anything at or below `path` last changed: written, renamed or put there.
+///
+/// A directory's own time only tracks its direct entries, so everything in it
+/// counts. With a `map`, trees nothing changed in are read from it.
+pub fn newest_change(path: &Path, map: Option<&DiskMap>) -> Option<SystemTime> {
+    let stat = sys::stat(path).ok()?;
+    if stat.kind != Kind::Dir {
+        return Some(stat.changed);
+    }
+    Some(activity_of(path, &stat, map).newest)
+}
+
+fn activity_of(dir: &Path, stat: &Stat, map: Option<&DiskMap>) -> Activity {
+    if let Some(known) = map.and_then(|map| map.activity(dir)) {
+        return known;
+    }
+    let children = sys::read_dir(dir);
+    let mut activity = Activity {
+        newest: stat.changed,
+        oldest: stat.changed,
+        occupied: stat.allocated,
+        shared: false,
+        special: !stat.mine || children.is_err(),
+    };
+    let children = children.unwrap_or_default();
+    let remembered = children.len() >= Activity::WORTH_KEEPING;
+    let below: Vec<Activity> = children
+        .into_par_iter()
+        .map(|child| {
+            if child.stat.kind == Kind::Dir {
+                return activity_of(&dir.join(&child.name), &child.stat, map);
+            }
+            Activity {
+                newest: child.stat.changed,
+                oldest: child.stat.changed,
+                occupied: child.stat.allocated,
+                shared: child.stat.sharing != Sharing::No,
+                special: !child.stat.mine
+                    || matches!(child.stat.kind, Kind::Socket | Kind::Endpoint),
+            }
+        })
+        .collect();
+    for child in below {
+        activity.add(&child);
+    }
+    if remembered && let Some(map) = map {
+        map.add_activity(dir, activity);
+    }
+    activity
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_deep_inside_is_the_newest_and_memory_agrees() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let deep = tmp.path().join("a/b");
+        std::fs::create_dir_all(&deep).expect("dirs");
+        for i in 0..Activity::WORTH_KEEPING {
+            std::fs::write(deep.join(i.to_string()), b"x").expect("file");
+        }
+        let later = SystemTime::now() + std::time::Duration::from_secs(500);
+        std::fs::File::options()
+            .write(true)
+            .open(deep.join("7"))
+            .expect("open")
+            .set_modified(later)
+            .expect("mtime");
+        let map = DiskMap::empty();
+        for map in [None, Some(&map), Some(&map)] {
+            assert_eq!(newest_change(tmp.path(), map), Some(later));
+        }
+        assert!(map.activity(&deep).is_some());
+    }
 }

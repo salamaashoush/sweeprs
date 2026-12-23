@@ -180,7 +180,7 @@ fn with_warm_caches<T: Send>(
     config: &Config,
     scan: impl FnOnce() -> T + Send,
 ) -> T {
-    crate::scanner::walker::reset_size_cache();
+    crate::scanner::disk_map::begin();
     crate::scanner::cli_cache::reset();
     crate::scanner::project_index::reset(&config.scan.project_roots);
 
@@ -196,7 +196,10 @@ fn with_warm_caches<T: Send>(
             });
         }
         let result = scan();
-        crate::scanner::walker::persist_listings();
+        crate::scanner::tree::persist();
+        if let Some(map) = crate::scanner::disk_map::current() {
+            timed_phase("save disk map", || map.save());
+        }
         result
     })
 }
@@ -314,6 +317,7 @@ fn finalize(entries: Vec<ScannedEntry>, config: &Config) -> ScanResult {
         total_size,
         disk_info: None,
         scan_duration_secs: None,
+        scanned_at: None,
     }
 }
 
@@ -349,7 +353,7 @@ fn drop_protected(mut entries: Vec<ScannedEntry>, config: &Config) -> Vec<Scanne
 ///
 /// Scan time is dominated by a handful of rules walking dense trees, and which
 /// ones those are depends entirely on what the machine has on it.
-fn profiling_enabled() -> bool {
+pub fn profiling_enabled() -> bool {
     std::env::var_os("SWEEPRS_PROFILE").is_some_and(|v| v != "0")
 }
 

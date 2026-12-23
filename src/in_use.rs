@@ -104,6 +104,13 @@ impl OpenFiles {
         self.files.contains_key(path)
     }
 
+    /// Whether a program has something at or below `path` open, or works there;
+    /// `path` as above.
+    pub fn touches(&self, path: &Path) -> bool {
+        Self::first_under(&self.files, path).is_some()
+            || Self::first_under(&self.working_dirs, path).is_some()
+    }
+
     /// Whether a process works in exactly this directory; `path` as above.
     pub fn works_in(&self, path: &Path) -> bool {
         self.working_dirs.contains_key(path)

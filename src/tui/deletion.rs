@@ -9,11 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use crate::cleaner;
+use crate::cleaner::{self, Circumstances};
 use crate::config::Config;
-use crate::in_use;
 use crate::scanner::entry::ScannedEntry;
 use crate::virtual_entry;
 
@@ -50,7 +49,7 @@ pub struct DeletionJob {
 }
 
 impl DeletionJob {
-    pub fn start(entries: &[ScannedEntry], config: Config) -> Self {
+    pub fn start(entries: &[ScannedEntry], config: Config, seen_at: SystemTime) -> Self {
         let order: Vec<&ScannedEntry> = entries.iter().collect();
         let (nested, outer) = cleaner::nested_first(&order);
         let entries: Vec<ScannedEntry> = nested.into_iter().chain(outer).cloned().collect();
@@ -64,6 +63,7 @@ impl DeletionJob {
             run(
                 &worker_entries,
                 &config,
+                seen_at,
                 &worker_stop,
                 &worker_progress,
                 &tx,
@@ -158,11 +158,12 @@ impl DeletionJob {
 fn run(
     entries: &[ScannedEntry],
     config: &Config,
+    seen_at: SystemTime,
     stop: &AtomicBool,
     progress: &AtomicU64,
     tx: &Sender<Update>,
 ) {
-    let open_files = in_use::OpenFiles::snapshot();
+    let now = Circumstances::before(&entries.iter().collect::<Vec<_>>(), seen_at);
     for (index, entry) in entries.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -171,7 +172,7 @@ fn run(
         if tx.send(Update::Started(index)).is_err() {
             return;
         }
-        let (freed, error) = delete_one(entry, config, open_files.as_ref(), progress);
+        let (freed, error) = delete_one(entry, config, &now, progress);
         if tx
             .send(Update::Finished {
                 index,
@@ -189,12 +190,10 @@ fn run(
 fn delete_one(
     entry: &ScannedEntry,
     config: &Config,
-    open_files: Option<&in_use::OpenFiles>,
+    now: &Circumstances,
     progress: &AtomicU64,
 ) -> (u64, Option<String>) {
-    let outcome = cleaner::clean_entry(entry, config, open_files, &|path| {
-        delete_in_parts(path, progress)
-    });
+    let outcome = cleaner::clean_entry(entry, config, now, &|path| delete_in_parts(path, progress));
     (outcome.freed, outcome.error.or(outcome.kept))
 }
 
@@ -290,6 +289,7 @@ mod tests {
         let mut job = DeletionJob::start(
             &[entry(cache.clone(), 8192), entry(privileged.clone(), 10)],
             Config::default(),
+            SystemTime::now(),
         );
         wait(&mut job);
 
@@ -310,6 +310,7 @@ mod tests {
         run(
             &[entry(kept.clone(), 1)],
             &Config::default(),
+            SystemTime::now(),
             &AtomicBool::new(true),
             &AtomicU64::new(0),
             &tx,

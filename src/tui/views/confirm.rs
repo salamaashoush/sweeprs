@@ -5,6 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
+use crate::cleaner::DANGER_WORD;
 use crate::output;
 use crate::scanner::entry::{SafetyLevel, ScannedEntry};
 use crate::tui::theme;
@@ -33,7 +34,7 @@ pub fn safety_word(safety: SafetyLevel) -> Span<'static> {
     )
 }
 
-pub fn render(f: &mut Frame, area: Rect, entries: &[ScannedEntry]) {
+pub fn render(f: &mut Frame, area: Rect, entries: &[ScannedEntry], typed: &str) {
     let dialog_area = centered_rect(80, 75, area);
     f.render_widget(Clear, dialog_area);
 
@@ -85,12 +86,24 @@ pub fn render(f: &mut Frame, area: Rect, entries: &[ScannedEntry]) {
     }
 
     lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled("  y ", Style::default().fg(theme::GREEN).bold()),
-        Span::styled("delete", Style::default().fg(theme::FG)),
-        Span::styled("     n / Esc ", Style::default().fg(theme::ACCENT).bold()),
-        Span::styled("cancel", Style::default().fg(theme::FG)),
-    ]));
+    let key = |text: &'static str, color| Span::styled(text, Style::default().fg(color).bold());
+    let word = |text: String| Span::styled(text, Style::default().fg(theme::FG));
+    lines.push(Line::from(if danger > 0 {
+        vec![
+            word("  type ".to_owned()),
+            key(DANGER_WORD, theme::RED),
+            word(format!(" and Enter: {typed}█")),
+            key("     Esc ", theme::ACCENT),
+            word("cancel".to_owned()),
+        ]
+    } else {
+        vec![
+            key("  y ", theme::GREEN),
+            word("delete".to_owned()),
+            key("     n / Esc ", theme::ACCENT),
+            word("cancel".to_owned()),
+        ]
+    }));
 
     let border_color = if danger > 0 {
         theme::RED
@@ -107,10 +120,11 @@ pub fn render(f: &mut Frame, area: Rect, entries: &[ScannedEntry]) {
     f.render_widget(dialog, dialog_area);
 }
 
-/// The entries largest first, as many as fit in `room` lines.
+/// The entries, as many as fit in `room` lines: what has no other copy first,
+/// then the largest.
 fn entry_lines(entries: &[ScannedEntry], room: usize, inner_width: usize) -> Vec<Line<'static>> {
     let mut sorted: Vec<&ScannedEntry> = entries.iter().collect();
-    sorted.sort_by_key(|e| std::cmp::Reverse(e.size));
+    sorted.sort_by_key(|e| std::cmp::Reverse((e.safety, e.size)));
 
     let shown = if sorted.len() > room {
         room.saturating_sub(1)

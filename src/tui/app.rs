@@ -1,6 +1,6 @@
 use std::sync::mpsc;
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -30,6 +30,10 @@ pub struct App {
     pub cursor: usize,
     pub scroll_offset: usize,
     pub selected_for_deletion: Vec<ScannedEntry>,
+    /// When what is selected was found.
+    seen_at: SystemTime,
+    /// What was typed so far to confirm deleting Danger items.
+    pub typed: String,
     pub deletion: Option<DeletionJob>,
     pub config: Config,
     pub scan_receiver: Option<mpsc::Receiver<ScanUpdate>>,
@@ -77,6 +81,8 @@ impl App {
             cursor: 0,
             scroll_offset: 0,
             selected_for_deletion: Vec::new(),
+            seen_at: SystemTime::now(),
+            typed: String::new(),
             deletion: None,
             config,
             scan_receiver: None,
@@ -161,6 +167,8 @@ impl App {
                     self.result.total_size = deduped.iter().map(|e| e.size).sum();
                     self.result.entries = deduped;
                     self.result.scan_duration_secs = Some(duration_secs);
+                    self.result.scanned_at =
+                        SystemTime::now().checked_sub(Duration::from_secs_f64(duration_secs));
                     self.result.disk_info = disk_info;
                     finished = true;
                 }
@@ -286,7 +294,7 @@ impl App {
             KeyCode::Char('r') => explorer.refresh(),
             KeyCode::Char('d') => {
                 if let Some(entry) = explorer.deletion_entry() {
-                    self.confirm_deletion(vec![entry]);
+                    self.confirm_deletion(vec![entry], SystemTime::now());
                 }
             }
             KeyCode::Char('e' | 'q') | KeyCode::Esc => {
@@ -391,7 +399,8 @@ impl App {
             KeyCode::Char('d') => {
                 let selected = self.tree.selected_entries();
                 if !selected.is_empty() {
-                    self.confirm_deletion(selected);
+                    let seen_at = self.result.scanned_at.unwrap_or(SystemTime::UNIX_EPOCH);
+                    self.confirm_deletion(selected, seen_at);
                 }
             }
             KeyCode::Char('r') => {
@@ -478,23 +487,50 @@ impl App {
 
     /// Ask about `entries`, or delete them at once when the config says not to
     /// ask. What has no other copy is always asked about.
-    fn confirm_deletion(&mut self, entries: Vec<ScannedEntry>) {
-        let irreplaceable = entries.iter().any(|e| e.safety >= SafetyLevel::Danger);
+    fn confirm_deletion(&mut self, entries: Vec<ScannedEntry>, seen_at: SystemTime) {
         self.selected_for_deletion = entries;
-        if self.config.general.confirm_before_delete || irreplaceable {
+        self.seen_at = seen_at;
+        self.typed.clear();
+        if self.config.general.confirm_before_delete || self.danger_selected() {
             self.view = View::Confirm;
         } else {
             self.start_deletion();
         }
     }
 
+    fn danger_selected(&self) -> bool {
+        self.selected_for_deletion
+            .iter()
+            .any(|e| e.safety >= SafetyLevel::Danger)
+    }
+
     fn start_deletion(&mut self) {
         let entries = std::mem::take(&mut self.selected_for_deletion);
-        self.deletion = Some(DeletionJob::start(&entries, self.config.clone()));
+        self.deletion = Some(DeletionJob::start(
+            &entries,
+            self.config.clone(),
+            self.seen_at,
+        ));
         self.view = View::Deleting;
     }
 
     fn handle_confirm_key(&mut self, key: KeyEvent) {
+        if self.danger_selected() {
+            match key.code {
+                KeyCode::Esc => self.view = self.home_view(),
+                KeyCode::Backspace => {
+                    self.typed.pop();
+                }
+                KeyCode::Enter if self.typed == crate::cleaner::DANGER_WORD => {
+                    self.start_deletion();
+                }
+                KeyCode::Char(c) if self.typed.len() < crate::cleaner::DANGER_WORD.len() => {
+                    self.typed.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
         match key.code {
             KeyCode::Char('y') => {
                 self.start_deletion();
@@ -676,6 +712,13 @@ mod tests {
 
         app.handle_key(KeyEvent::from(KeyCode::Char('d')));
         app.handle_key(KeyEvent::from(KeyCode::Char('y')));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.view, View::Confirm, "one key is not enough for Danger");
+        app.handle_key(KeyEvent::from(KeyCode::Backspace));
+        for c in crate::cleaner::DANGER_WORD.chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(app.view, View::Deleting);
         while app.deletion.as_ref().is_some_and(|job| !job.is_finished()) {
             app.check_deletion();

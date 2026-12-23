@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -36,6 +36,8 @@ pub struct CleanOptions {
     /// Entries less safe than this are left out.
     pub max_safety: SafetyLevel,
     pub action: CleanAction,
+    /// When the entries were found.
+    pub seen_at: SystemTime,
     /// Rules that stand for a command rather than a path read their thresholds
     /// back out of the config at clean time.
     pub config: Config,
@@ -85,6 +87,7 @@ pub fn clean(entries: &[ScannedEntry], options: &CleanOptions) -> Result<()> {
             .into_iter()
             .filter(|e| choice.includes(e))
             .collect();
+        let to_clean = confirm_danger(to_clean)?;
         let size = to_clean.iter().map(|e| e.size).sum();
         (to_clean, size)
     };
@@ -98,8 +101,8 @@ pub fn clean(entries: &[ScannedEntry], options: &CleanOptions) -> Result<()> {
         CleanAction::Archive(dir) => (true, dir.as_deref()),
         CleanAction::Delete => (false, None),
     };
-    let open_files = in_use::OpenFiles::snapshot();
-    if open_files.is_none() {
+    let now = Circumstances::before(&to_clean, options.seen_at);
+    if now.open.is_none() {
         // With somebody at the prompt a warning will do. Unattended, nobody is
         // there to see a program lose the files it is using.
         if options.skip_confirm {
@@ -116,7 +119,7 @@ pub fn clean(entries: &[ScannedEntry], options: &CleanOptions) -> Result<()> {
         archive,
         archive_dir,
         &options.config,
-        open_files.as_ref(),
+        &now,
     );
     Ok(())
 }
@@ -236,21 +239,16 @@ fn parse_choice(input: &str, category_groups: &[(Category, Vec<&ScannedEntry>)])
     }
 }
 
+fn ask(question: &str) -> Result<String> {
+    print!("{question}{} ", "›".cyan().bold());
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().to_owned())
+}
+
 /// Ask which of the listed entries to clean.
 fn interactive_confirm(category_groups: &[(Category, Vec<&ScannedEntry>)]) -> Result<Choice> {
-    let has_danger = category_groups
-        .iter()
-        .flat_map(|(_, entries)| entries)
-        .any(|e| e.safety == SafetyLevel::Danger);
-    if has_danger {
-        println!(
-            "\n{}",
-            "Some items are Danger: what they hold has no other copy."
-                .red()
-                .bold()
-        );
-    }
-
     let choices = [
         ("y", "everything"),
         ("s", "safe only"),
@@ -267,19 +265,55 @@ fn interactive_confirm(category_groups: &[(Category, Vec<&ScannedEntry>)]) -> Re
             .collect::<Vec<_>>()
             .join("   ")
     );
-    print!("{} ", "›".cyan().bold());
-    io::stdout().flush()?;
-
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-    let choice = parse_choice(&input, category_groups);
-    if choice == Choice::Cancel
-        && !input.trim().is_empty()
-        && !matches!(input.trim(), "n" | "no" | "q")
-    {
+    let answer = ask("")?;
+    let choice = parse_choice(&answer, category_groups);
+    if choice == Choice::Cancel && !matches!(answer.as_str(), "" | "n" | "no" | "q") {
         println!("{}", "No valid selection.".yellow());
     }
     Ok(choice)
+}
+
+/// What has to be typed before anything without another copy is deleted.
+pub const DANGER_WORD: &str = "delete";
+
+/// Name every Danger entry among `chosen` and ask about them by themselves.
+///
+/// The listing sums small entries into one line, and a `y` answers for all of
+/// it at once. Neither is enough for what cannot be had back.
+fn confirm_danger(chosen: Vec<&ScannedEntry>) -> Result<Vec<&ScannedEntry>> {
+    let (danger, rest): (Vec<&ScannedEntry>, Vec<&ScannedEntry>) = chosen
+        .into_iter()
+        .partition(|e| e.safety == SafetyLevel::Danger);
+    if danger.is_empty() {
+        return Ok(rest);
+    }
+    let size = util::human_size(danger.iter().map(|e| e.size).sum());
+    println!(
+        "\n{}",
+        format!(
+            "{} with no other copy, {size}:",
+            output::plural(danger.len(), "item", "items")
+        )
+        .red()
+        .bold()
+    );
+    for entry in &danger {
+        println!(
+            "  {:>10}  {}  {}",
+            util::human_size(entry.size),
+            virtual_entry::display(&entry.path),
+            entry.description.dim()
+        );
+    }
+    let question = format!(
+        "Type {} to lose them for good, or press Enter to keep them ",
+        DANGER_WORD.bold()
+    );
+    if ask(&question)? == DANGER_WORD {
+        return Ok(rest.into_iter().chain(danger).collect());
+    }
+    println!("{}", "Danger items are kept.".dim());
+    Ok(rest)
 }
 
 /// Local Time Machine snapshots of the root volume.
@@ -337,6 +371,50 @@ fn can_go_in_part(entry: &ScannedEntry) -> bool {
         )
 }
 
+/// What a clean knows of the machine as it starts.
+#[derive(Default)]
+pub struct Circumstances {
+    open: Option<in_use::OpenFiles>,
+    /// Entries that are not what was confirmed any more.
+    changed: rustc_hash::FxHashSet<PathBuf>,
+}
+
+impl Circumstances {
+    /// Look at everything before anything goes: deleting one entry changes the
+    /// directory it was in, which may be another.
+    pub fn before(entries: &[&ScannedEntry], seen_at: SystemTime) -> Self {
+        let changed = entries
+            .par_iter()
+            .filter(|e| must_be_as_listed(e) && !virtual_entry::is_virtual(&e.path))
+            .filter(|e| {
+                crate::scanner::walker::newest_change(&e.path, None)
+                    .is_some_and(|changed| changed > seen_at)
+            })
+            .map(|e| e.path.clone())
+            .collect();
+        Self {
+            open: in_use::OpenFiles::snapshot(),
+            changed,
+        }
+    }
+}
+
+/// Whether an entry stands for its contents as they were listed.
+///
+/// A cache, build output or an installed tool is the same thing however often
+/// its files change. Everything else was offered because of what was in it or
+/// because nothing had touched it, and a change makes that untrue.
+fn must_be_as_listed(entry: &ScannedEntry) -> bool {
+    entry.safety == SafetyLevel::Danger
+        || matches!(
+            entry.category,
+            Category::SystemJunk
+                | Category::AgentLeftovers
+                | Category::AgentSession
+                | Category::OldDownload
+        )
+}
+
 /// Clean one entry, whatever kind it is, and record it.
 ///
 /// `remove` deletes a path that nothing is using; the TUI passes one that
@@ -344,7 +422,7 @@ fn can_go_in_part(entry: &ScannedEntry) -> bool {
 pub fn clean_entry(
     entry: &ScannedEntry,
     config: &Config,
-    open: Option<&in_use::OpenFiles>,
+    now: &Circumstances,
     remove: &dyn Fn(&Path) -> io::Result<()>,
 ) -> Cleaned {
     if entry.safety == SafetyLevel::Error {
@@ -352,7 +430,7 @@ pub fn clean_entry(
     }
     if virtual_entry::is_virtual(&entry.path) {
         let path = entry.path.display().to_string();
-        return match virtual_entry::clean(&path, config, open) {
+        return match virtual_entry::clean(&path, config, now.open.as_ref()) {
             Ok(freed) => {
                 let freed = freed.unwrap_or(entry.size);
                 journal::record(entry, freed);
@@ -376,6 +454,11 @@ pub fn clean_entry(
     }
     if let Err(refusal) = guard::check(&entry.path) {
         return Cleaned::failed(refusal.to_string());
+    }
+
+    let open = now.open.as_ref();
+    if now.changed.contains(&entry.path) {
+        return Cleaned::kept("changed since it was listed");
     }
 
     let holder = open.and_then(|open| open.held_under(&entry.path));
@@ -456,7 +539,7 @@ fn delete_entries<'e>(
     archive: bool,
     archive_dir: Option<&Path>,
     config: &Config,
-    open: Option<&in_use::OpenFiles>,
+    now: &Circumstances,
 ) {
     let free_before = free_space();
 
@@ -486,7 +569,7 @@ fn delete_entries<'e>(
 
     let action = if archive { "Archiving" } else { "Cleaning" };
 
-    let slow_failures = run_slow_operations(&slow_entries, &cleaned, config, open);
+    let slow_failures = run_slow_operations(&slow_entries, &cleaned, config, now);
     gone.fetch_add(slow_entries.len() - slow_failures, Ordering::Relaxed);
 
     // Phase 2: parallel filesystem deletions with progress bar
@@ -503,7 +586,7 @@ fn delete_entries<'e>(
 
         let clean_one = |entry: &'e ScannedEntry| {
             bar.set_message(util::tilde_path(&entry.path));
-            let outcome = clean_entry(entry, config, open, &|path| {
+            let outcome = clean_entry(entry, config, now, &|path| {
                 if archive {
                     archive_path(path, archive_dir)
                 } else {
@@ -660,7 +743,7 @@ fn run_slow_operations(
     entries: &[&ScannedEntry],
     cleaned: &AtomicU64,
     config: &Config,
-    open: Option<&in_use::OpenFiles>,
+    now: &Circumstances,
 ) -> usize {
     if entries.is_empty() {
         return 0;
@@ -681,7 +764,7 @@ fn run_slow_operations(
         spinner.enable_steady_tick(Duration::from_millis(80));
 
         let started = Instant::now();
-        let outcome = clean_entry(entry, config, open, &delete_path);
+        let outcome = clean_entry(entry, config, now, &delete_path);
         let elapsed = started.elapsed();
 
         spinner.finish_and_clear();
@@ -855,7 +938,7 @@ mod tests {
             false,
             None,
             &Config::default(),
-            None,
+            &Circumstances::default(),
         );
 
         assert!(!cache.exists());
@@ -964,6 +1047,41 @@ mod tests {
         assert!(dir.join("secret").exists());
         assert!(!tmp.path().join("project.tar.zst").exists());
         assert!(!tmp.path().join("project.tar.gz").exists());
+    }
+
+    #[test]
+    fn what_changed_after_it_was_listed_is_kept_and_its_parts_do_not_count() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let scratch = |name: &str| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(dir.join("build")).expect("dir");
+            std::fs::write(dir.join("build/out"), vec![1u8; 8192]).expect("file");
+            let mut entry = listed(Category::AgentLeftovers, SafetyLevel::Danger);
+            entry.path = dir;
+            entry
+        };
+        let (idle, written, cache) = (scratch("idle"), scratch("written"), scratch("cache"));
+        let mut part = listed(Category::AgentLeftovers, SafetyLevel::Caution);
+        part.path = idle.path.join("build");
+        let cache = ScannedEntry {
+            category: Category::AppCache,
+            safety: SafetyLevel::Safe,
+            ..cache
+        };
+
+        std::thread::sleep(Duration::from_millis(1100));
+        let seen_at = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(written.path.join("build/new"), b"work").expect("file");
+        std::fs::write(cache.path.join("build/new"), b"more").expect("file");
+
+        let entries = [&idle, &part, &written, &cache];
+        let now = Circumstances::before(&entries, seen_at);
+        delete_entries(&entries, 0, false, None, &Config::default(), &now);
+
+        assert!(!idle.path.exists());
+        assert!(written.path.join("build/new").exists());
+        assert!(!cache.path.exists(), "a cache is one however full");
     }
 
     #[test]

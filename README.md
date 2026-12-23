@@ -32,6 +32,8 @@ safely with dry-run by default.
 - **Readable output** -- each category lists its largest items with the rest summed into one line, columns fit the terminal width, and colour only goes to a terminal (`NO_COLOR` is honoured)
 - **Parallel scanning** -- rayon-powered concurrent rule execution; run `sweeprs scan` with `SWEEPRS_PROFILE=1` to print per-rule timings, slowest first
 - **Platform optimized** -- uses native OS primitives for fast scanning on each platform
+- **Quick rescans (macOS)** -- what a scan learns about a directory is used again until the system's own change log shows something in it changed; no background process is needed
+- **Confirms what it deletes** -- items with no other copy are named one by one and need the word `delete`; anything offered for being idle or unique that changed since it was listed is kept
 - **Streaming results** -- TUI updates as each rule completes, no waiting for full scan
 - **Docker and Homebrew** -- detects and prunes containers, images, volumes, caches, and unneeded formulae
 - **Gitignore-aware** -- finds large directories ignored by git in your projects
@@ -654,10 +656,12 @@ src/
     tree.rs          Hierarchical data model for scan results
   sys/               What differs between systems: sizes, sharing, ownership, processes
     macos.rs         Directory listing with getattrlistbulk
+    macos_changes.rs What changed since a position in the FSEvents log
     unix.rs, windows.rs
   scanner/
     mod.rs           Scan orchestration
-    tree.rs          What deleting a tree frees, remembered between scans
+    tree.rs          What deleting a tree frees
+    disk_map.rs      Facts about directories, kept in SQLite while they stay true
     project_index.rs Projects and repositories, walked once per scan
     cli_cache.rs     Output of docker, brew, simctl and others, fetched once per scan
   rules/
