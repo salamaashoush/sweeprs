@@ -39,7 +39,7 @@ enum Command {
         json: bool,
         /// Scan specific category
         #[arg(short, long)]
-        category: Option<CategoryArg>,
+        category: Option<Category>,
         /// Only show entries matching this glob (repeatable)
         #[arg(short, long = "filter")]
         filters: Vec<String>,
@@ -153,118 +153,27 @@ enum Command {
     },
 }
 
-#[derive(Clone, ValueEnum)]
-enum CategoryArg {
-    Cache,
-    Build,
-    Deps,
-    Browser,
-    Ide,
-    Toolchain,
-    Docker,
-    Logs,
-    Trash,
-    Downloads,
-    LargeFiles,
-    Duplicates,
-    Macos,
-    Linux,
-    AppCache,
-    SystemJunk,
-    MobileBackup,
-    Llm,
-    Simulator,
-    Ai,
-    AgentSessions,
-    StaleProject,
-    AgentLeftovers,
-}
-
-impl CategoryArg {
-    fn to_category(&self) -> Category {
-        match self {
-            Self::Cache => Category::PackageCache,
-            Self::Build => Category::BuildArtifact,
-            Self::Deps => Category::InstalledDeps,
-            Self::Browser => Category::BrowserCache,
-            Self::Ide => Category::IdeCache,
-            Self::Toolchain => Category::Toolchain,
-            Self::Docker => Category::Docker,
-            Self::Logs => Category::LogFile,
-            Self::Trash => Category::Trash,
-            Self::Downloads => Category::OldDownload,
-            Self::LargeFiles => Category::LargeFile,
-            Self::Duplicates => Category::Duplicate,
-            Self::Macos => Category::MacosSpecific,
-            Self::Linux => Category::LinuxSpecific,
-            Self::AppCache => Category::AppCache,
-            Self::SystemJunk => Category::SystemJunk,
-            Self::MobileBackup => Category::MobileBackup,
-            Self::Llm => Category::LlmModels,
-            Self::Simulator => Category::Simulator,
-            Self::Ai => Category::AiTools,
-            Self::AgentSessions => Category::AgentSession,
-            Self::StaleProject => Category::StaleProject,
-            Self::AgentLeftovers => Category::AgentLeftovers,
-        }
-    }
-}
-
-#[derive(Clone, ValueEnum)]
+/// What `clean` is told to clean: one category, or all of them.
+#[derive(Clone)]
 enum CleanTarget {
     All,
-    Cache,
-    Build,
-    Deps,
-    Browser,
-    Ide,
-    Toolchain,
-    Docker,
-    Logs,
-    Trash,
-    Downloads,
-    LargeFiles,
-    Duplicates,
-    Macos,
-    Linux,
-    AppCache,
-    SystemJunk,
-    MobileBackup,
-    Llm,
-    Simulator,
-    Ai,
-    AgentSessions,
-    StaleProject,
-    AgentLeftovers,
+    One(Category),
 }
 
-impl CleanTarget {
-    fn to_category(&self) -> Option<Category> {
+impl ValueEnum for CleanTarget {
+    fn value_variants<'a>() -> &'a [Self] {
+        static TARGETS: std::sync::LazyLock<Vec<CleanTarget>> = std::sync::LazyLock::new(|| {
+            std::iter::once(CleanTarget::All)
+                .chain(Category::ALL.iter().copied().map(CleanTarget::One))
+                .collect()
+        });
+        &TARGETS
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
         match self {
-            Self::All => None,
-            Self::Cache => Some(Category::PackageCache),
-            Self::Build => Some(Category::BuildArtifact),
-            Self::Deps => Some(Category::InstalledDeps),
-            Self::Browser => Some(Category::BrowserCache),
-            Self::Ide => Some(Category::IdeCache),
-            Self::Toolchain => Some(Category::Toolchain),
-            Self::Docker => Some(Category::Docker),
-            Self::Logs => Some(Category::LogFile),
-            Self::Trash => Some(Category::Trash),
-            Self::Downloads => Some(Category::OldDownload),
-            Self::LargeFiles => Some(Category::LargeFile),
-            Self::Duplicates => Some(Category::Duplicate),
-            Self::Macos => Some(Category::MacosSpecific),
-            Self::Linux => Some(Category::LinuxSpecific),
-            Self::AppCache => Some(Category::AppCache),
-            Self::SystemJunk => Some(Category::SystemJunk),
-            Self::MobileBackup => Some(Category::MobileBackup),
-            Self::Llm => Some(Category::LlmModels),
-            Self::Simulator => Some(Category::Simulator),
-            Self::Ai => Some(Category::AiTools),
-            Self::AgentSessions => Some(Category::AgentSession),
-            Self::StaleProject => Some(Category::StaleProject),
-            Self::AgentLeftovers => Some(Category::AgentLeftovers),
+            Self::All => Some(clap::builder::PossibleValue::new("all")),
+            Self::One(category) => category.to_possible_value(),
         }
     }
 }
@@ -347,7 +256,7 @@ fn main() -> Result<()> {
                 let data = std::fs::read_to_string(load_path)?;
                 serde_json::from_str(&data)?
             } else {
-                let named = category.map(|c| [c.to_category()]);
+                let named = category.map(|c| [c]);
                 scanner::scan(&config, named.as_ref().map(<[_; 1]>::as_slice), !json)
             };
 
@@ -397,7 +306,13 @@ fn main() -> Result<()> {
             let categories: Option<Vec<Category>> = if targets.is_empty() {
                 Some(config.default_clean_categories())
             } else {
-                targets.iter().map(CleanTarget::to_category).collect()
+                targets
+                    .iter()
+                    .map(|target| match target {
+                        CleanTarget::All => None,
+                        CleanTarget::One(category) => Some(*category),
+                    })
+                    .collect()
             };
 
             let mut result = match (&session, categories) {
@@ -493,6 +408,7 @@ fn main() -> Result<()> {
                 } else {
                     println!("No config file. Run `sweeprs config --init` to create one.");
                 }
+                println!("Your rules: {}", config::Config::rules_dir().display());
             }
         }
         Some(Command::Categories) => {
@@ -501,36 +417,11 @@ fn main() -> Result<()> {
                 format!("{:<24}{:<9}{}", "CATEGORY", "SAFETY", "ARGUMENT").dim()
             );
             for cat in Category::ALL {
-                let arg = match cat {
-                    Category::PackageCache => "cache",
-                    Category::BuildArtifact => "build",
-                    Category::InstalledDeps => "deps",
-                    Category::BrowserCache => "browser",
-                    Category::IdeCache => "ide",
-                    Category::Toolchain => "toolchain",
-                    Category::Docker => "docker",
-                    Category::LogFile => "logs",
-                    Category::Trash => "trash",
-                    Category::OldDownload => "downloads",
-                    Category::LargeFile => "large-files",
-                    Category::Duplicate => "duplicates",
-                    Category::MacosSpecific => "macos",
-                    Category::LinuxSpecific => "linux",
-                    Category::AppCache => "app-cache",
-                    Category::SystemJunk => "system-junk",
-                    Category::MobileBackup => "mobile-backup",
-                    Category::LlmModels => "llm",
-                    Category::Simulator => "simulator",
-                    Category::AiTools => "ai",
-                    Category::AgentSession => "agent-sessions",
-                    Category::StaleProject => "stale-project",
-                    Category::AgentLeftovers => "agent-leftovers",
-                };
                 println!(
                     "{:<24}{}  {}",
                     cat.to_string(),
                     output::badge(cat.default_safety()),
-                    arg.cyan()
+                    cat.arg().cyan()
                 );
             }
         }

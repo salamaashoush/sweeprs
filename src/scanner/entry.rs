@@ -32,7 +32,6 @@ pub enum Category {
 }
 
 impl Category {
-    #[allow(dead_code)]
     pub const ALL: &[Self] = &[
         Self::PackageCache,
         Self::BuildArtifact,
@@ -58,6 +57,55 @@ impl Category {
         Self::StaleProject,
         Self::AgentLeftovers,
     ];
+
+    /// The name used on the command line, in the config and in rule files.
+    pub fn arg(self) -> &'static str {
+        match self {
+            Self::PackageCache => "cache",
+            Self::BuildArtifact => "build",
+            Self::InstalledDeps => "deps",
+            Self::BrowserCache => "browser",
+            Self::IdeCache => "ide",
+            Self::Toolchain => "toolchain",
+            Self::Docker => "docker",
+            Self::LogFile => "logs",
+            Self::Trash => "trash",
+            Self::OldDownload => "downloads",
+            Self::LargeFile => "large-files",
+            Self::Duplicate => "duplicates",
+            Self::MacosSpecific => "macos",
+            Self::LinuxSpecific => "linux",
+            Self::AppCache => "app-cache",
+            Self::SystemJunk => "system-junk",
+            Self::MobileBackup => "mobile-backup",
+            Self::LlmModels => "llm",
+            Self::Simulator => "simulator",
+            Self::AiTools => "ai",
+            Self::AgentSession => "agent-sessions",
+            Self::StaleProject => "stale-project",
+            Self::AgentLeftovers => "agent-leftovers",
+        }
+    }
+
+    /// Other names configs in use today may have.
+    fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::LlmModels => &["llm-models"],
+            Self::Simulator => &["simulators"],
+            Self::AiTools => &["ai-tools"],
+            Self::AgentSession => &["agent-session", "sessions"],
+            Self::StaleProject => &["stale-projects"],
+            Self::AgentLeftovers => &["leftovers"],
+            _ => &[],
+        }
+    }
+
+    pub fn from_arg(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|c| c.arg() == name || c.aliases().contains(&name))
+    }
 
     pub fn default_safety(self) -> SafetyLevel {
         match self {
@@ -87,6 +135,16 @@ impl Category {
                 SafetyLevel::Danger
             }
         }
+    }
+}
+
+impl clap::ValueEnum for Category {
+    fn value_variants<'a>() -> &'a [Self] {
+        Self::ALL
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        Some(clap::builder::PossibleValue::new(self.arg()).aliases(self.aliases()))
     }
 }
 
