@@ -494,8 +494,7 @@ fn print_header(result: &ScanResult) {
     let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M");
     let duration = result
         .scan_duration_secs
-        .map(|d| format!(" · {d:.1}s"))
-        .unwrap_or_default();
+        .map_or_default(|d| format!(" · {d:.1}s"));
     println!(
         "{} {}",
         "sweeprs scan".bold(),

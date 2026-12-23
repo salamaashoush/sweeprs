@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::rules;
 use crate::scanner;
 use crate::scanner::ScanUpdate;
-use crate::scanner::entry::{ScanResult, ScannedEntry};
+use crate::scanner::entry::{SafetyLevel, ScanResult, ScannedEntry};
 use crate::tui::deletion::DeletionJob;
 use crate::tui::explore::Explorer;
 use crate::tui::tree::{RowRef, Tree};
@@ -65,7 +65,7 @@ impl App {
         let cached = scan_cache.as_deref().and_then(Self::load_scan_cache);
         let has_cache = cached.is_some();
         let cached_at = cached.as_ref().map(|(_, at)| *at);
-        let result = cached.map(|(result, _)| result).unwrap_or_default();
+        let result = cached.map_or_default(|(result, _)| result);
         let tree = Tree::from_scan_result(&result);
 
         Self {
@@ -286,8 +286,7 @@ impl App {
             KeyCode::Char('r') => explorer.refresh(),
             KeyCode::Char('d') => {
                 if let Some(entry) = explorer.deletion_entry() {
-                    self.selected_for_deletion = vec![entry];
-                    self.view = View::Confirm;
+                    self.confirm_deletion(vec![entry]);
                 }
             }
             KeyCode::Char('e' | 'q') | KeyCode::Esc => {
@@ -392,8 +391,7 @@ impl App {
             KeyCode::Char('d') => {
                 let selected = self.tree.selected_entries();
                 if !selected.is_empty() {
-                    self.selected_for_deletion = selected;
-                    self.view = View::Confirm;
+                    self.confirm_deletion(selected);
                 }
             }
             KeyCode::Char('r') => {
@@ -478,12 +476,28 @@ impl App {
         }
     }
 
+    /// Ask about `entries`, or delete them at once when the config says not to
+    /// ask. What has no other copy is always asked about.
+    fn confirm_deletion(&mut self, entries: Vec<ScannedEntry>) {
+        let irreplaceable = entries.iter().any(|e| e.safety >= SafetyLevel::Danger);
+        self.selected_for_deletion = entries;
+        if self.config.general.confirm_before_delete || irreplaceable {
+            self.view = View::Confirm;
+        } else {
+            self.start_deletion();
+        }
+    }
+
+    fn start_deletion(&mut self) {
+        let entries = std::mem::take(&mut self.selected_for_deletion);
+        self.deletion = Some(DeletionJob::start(&entries, self.config.clone()));
+        self.view = View::Deleting;
+    }
+
     fn handle_confirm_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('y') => {
-                let entries = std::mem::take(&mut self.selected_for_deletion);
-                self.deletion = Some(DeletionJob::start(entries, self.config.clone()));
-                self.view = View::Deleting;
+                self.start_deletion();
             }
             KeyCode::Char('n') | KeyCode::Esc => {
                 self.view = self.home_view();
@@ -671,11 +685,9 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(app.view, View::Explore);
         assert!(!root.join("models").exists());
-        let names: Vec<_> = app
-            .explorer
-            .as_ref()
-            .map(|e| e.children.iter().map(|c| c.name.clone()).collect())
-            .unwrap_or_default();
+        let names: Vec<_> = app.explorer.as_ref().map_or_else(Vec::new, |e| {
+            e.children.iter().map(|c| c.name.clone()).collect()
+        });
         assert_eq!(names, ["notes.txt"]);
 
         app.handle_key(KeyEvent::from(KeyCode::Char('e')));

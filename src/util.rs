@@ -1,12 +1,31 @@
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use humansize::{BINARY, format_size};
 
 pub fn human_size(bytes: u64) -> String {
     format_size(bytes, BINARY)
+}
+
+/// Parse the decimal sizes docker, brew and ollama print: `4.608GB`, `34.6MB`,
+/// `12kB`, `0B`.
+pub fn parse_decimal_size(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let digits = text.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+    let (number, unit) = text.split_at(digits);
+    let multiplier = match unit.trim().to_ascii_uppercase().as_str() {
+        "B" => 1u64,
+        "KB" => 1_000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        "TB" => 1_000_000_000_000,
+        _ => return None,
+    };
+    let number: f64 = number.parse().ok()?;
+    Some((number * multiplier as f64) as u64)
 }
 
 /// A rough, readable age: `42s`, `5m`, `3h`, `2d`.
@@ -32,6 +51,18 @@ pub fn tilde_path(path: &Path) -> String {
     s
 }
 
+/// Write a file so that a reader never sees half of it, and an interrupted
+/// write leaves the previous version in place.
+pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("no parent directory"))?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    io::Write::write_all(&mut file, contents)?;
+    file.persist(path)?;
+    Ok(())
+}
+
 pub enum CommandOutcome {
     Completed(Output),
     TimedOut,
@@ -46,6 +77,35 @@ impl CommandOutcome {
             _ => None,
         }
     }
+}
+
+/// `PATH` with the places tools are installed in added at its end.
+///
+/// launchd, cron and systemd start programs with a bare `PATH`: no Homebrew, no
+/// `~/.local/bin`, sometimes no `/usr/sbin`, where `lsof` is. Without it nothing
+/// would know which files are in use.
+fn search_path() -> &'static std::ffi::OsStr {
+    static PATH: LazyLock<std::ffi::OsString> = LazyLock::new(|| {
+        let current = std::env::var_os("PATH").unwrap_or_default();
+        let mut dirs: Vec<PathBuf> = std::env::split_paths(&current).collect();
+        if cfg!(unix) {
+            let usual = [
+                "/usr/local/bin",
+                "/opt/homebrew/bin",
+                "/usr/bin",
+                "/bin",
+                "/usr/sbin",
+                "/sbin",
+            ];
+            dirs.extend(usual.iter().map(PathBuf::from));
+            if let Some(home) = dirs::home_dir() {
+                dirs.push(home.join(".local/bin"));
+                dirs.push(home.join(".cargo/bin"));
+            }
+        }
+        std::env::join_paths(dirs).unwrap_or(current)
+    });
+    &PATH
 }
 
 /// Run a command, killing it if it outlives `timeout`.
@@ -67,14 +127,11 @@ pub fn run_with_timeout(args: &[&str], timeout: Duration) -> CommandOutcome {
     let mut command = Command::new(args[0]);
     command
         .args(&args[1..])
+        .env("PATH", search_path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Its own process group, so a timeout reaches the helpers it spawns
-    // (`git gc` runs `repack` and `pack-objects`). Those inherit the pipes, and
-    // killing only the parent leaves the drain threads waiting on them.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    crate::sys::detach(&mut command);
 
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -90,13 +147,13 @@ pub fn run_with_timeout(args: &[&str], timeout: Duration) -> CommandOutcome {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    terminate(&mut child);
+                    crate::sys::stop_group(&mut child);
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
-                terminate(&mut child);
+                crate::sys::stop_group(&mut child);
                 return CommandOutcome::NotSpawned(e);
             }
         }
@@ -115,47 +172,52 @@ pub fn run_with_timeout(args: &[&str], timeout: Duration) -> CommandOutcome {
     }
 }
 
-/// Stop a child and everything in its process group.
-///
-/// SIGTERM first: git removes its `gc.pid` and temp packs on SIGTERM, but a
-/// SIGKILL leaves `gc.pid` behind and the repo reads as busy afterwards.
-#[cfg(unix)]
-fn terminate(child: &mut std::process::Child) {
-    use nix::sys::signal::{Signal, killpg};
-    use nix::unistd::Pid;
-
-    const GRACE: Duration = Duration::from_secs(3);
-
-    let Ok(pid) = i32::try_from(child.id()) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return;
-    };
-    let group = Pid::from_raw(pid);
-
-    let _ = killpg(group, Signal::SIGTERM);
-    let deadline = Instant::now() + GRACE;
-    while Instant::now() < deadline {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            break;
+/// Run a command to completion within `timeout`, turning a failure into an
+/// error that carries the last thing the command said.
+pub fn run_checked(args: &[&str], timeout: Duration) -> io::Result<Output> {
+    match run_with_timeout(args, timeout) {
+        CommandOutcome::Completed(output) if output.status.success() => Ok(output),
+        CommandOutcome::Completed(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let said = stderr
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("no output")
+                .trim();
+            Err(io::Error::other(format!("{}: {said}", args.join(" "))))
         }
-        std::thread::sleep(Duration::from_millis(20));
+        CommandOutcome::TimedOut => Err(io::Error::other(format!(
+            "{} did not finish in {}",
+            args.join(" "),
+            human_duration(timeout)
+        ))),
+        CommandOutcome::NotSpawned(e) => Err(e),
     }
-    // The leader may be gone while its helpers are still running.
-    let _ = killpg(group, Signal::SIGKILL);
-    let _ = child.wait();
-}
-
-#[cfg(not(unix))]
-fn terminate(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_tools_are_found_whatever_path_says() {
+        let dirs: Vec<PathBuf> = std::env::split_paths(search_path()).collect();
+        assert!(dirs.iter().any(|d| d.join("lsof").is_file()));
+    }
+
+    #[test]
+    fn decimal_sizes_of_every_tool_are_read() {
+        assert_eq!(parse_decimal_size("4.608GB"), Some(4_608_000_000));
+        assert_eq!(parse_decimal_size("1.5TB"), Some(1_500_000_000_000));
+        assert_eq!(parse_decimal_size("12kB"), Some(12_000));
+        assert_eq!(parse_decimal_size("274 MB"), Some(274_000_000));
+        assert_eq!(parse_decimal_size("0B"), Some(0));
+        assert_eq!(parse_decimal_size("lots"), None);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_timeout_is_not_held_up_by_a_grandchild_holding_the_pipes() {
         let started = Instant::now();
@@ -167,6 +229,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_command_that_finishes_reports_its_output() {
         let output = run_with_timeout(&["sh", "-c", "echo hi"], Duration::from_secs(10))

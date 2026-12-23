@@ -1,44 +1,11 @@
 use std::path::PathBuf;
 
 use crate::config::Config;
-use crate::rules::{CleanupRule, cache_rule};
+use crate::rules::CleanupRule;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
 use crate::scanner::walker;
 
 // --- Simple cache_rule! rules for XDG and system caches ---
-
-cache_rule!(
-    XdgThumbnailRule,
-    "XDG thumbnails",
-    Category::LinuxSpecific,
-    SafetyLevel::Safe,
-    ".cache/thumbnails"
-);
-
-cache_rule!(
-    XdgFontCacheRule,
-    "Fontconfig cache",
-    Category::LinuxSpecific,
-    SafetyLevel::Safe,
-    ".cache/fontconfig"
-);
-
-cache_rule!(
-    MesaShaderRule,
-    "Mesa shader cache",
-    Category::LinuxSpecific,
-    SafetyLevel::Safe,
-    ".cache/mesa_shader_cache",
-    ".cache/mesa_shader_cache_db"
-);
-
-cache_rule!(
-    ManCacheRule,
-    "Man page cache",
-    Category::LinuxSpecific,
-    SafetyLevel::Safe,
-    ".cache/man"
-);
 
 // --- systemd journal ---
 
@@ -71,28 +38,19 @@ impl CleanupRule for SystemdJournalRule {
         }
 
         // Use synthetic path so cleaner routes to journalctl --vacuum-size
-        vec![ScannedEntry {
-            path: PathBuf::from("journal:vacuum"),
+        vec![ScannedEntry::new(
+            PathBuf::from("journal:vacuum"),
             size,
-            category: Category::LinuxSpecific,
-            safety: SafetyLevel::Caution,
-            description: "systemd journal logs".to_owned(),
-            item_count: None,
-        }]
+            Category::LinuxSpecific,
+            SafetyLevel::Caution,
+            "systemd journal logs",
+        )]
     }
 }
 
 /// Clean systemd journal via journalctl --vacuum-size.
-pub fn clean_journal() -> Result<(), std::io::Error> {
-    let status = std::process::Command::new("sudo")
-        .args(["journalctl", "--vacuum-size=100M"])
-        .status()?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other("journalctl --vacuum-size failed"))
-    }
+pub fn clean_journal() -> std::io::Result<()> {
+    sudo(&["journalctl", "--vacuum-size=100M"])
 }
 
 /// Parse "Archived and active journals take up 1.2G in the file system." from journalctl output.
@@ -139,27 +97,22 @@ impl CleanupRule for AptCacheRule {
         if size == 0 {
             return Vec::new();
         }
-        vec![ScannedEntry {
-            path: PathBuf::from("apt:clean"),
-            size,
-            category: Category::LinuxSpecific,
-            safety: SafetyLevel::Safe,
-            description: format!("APT package cache ({count} packages)"),
-            item_count: Some(count),
-        }]
+        vec![
+            ScannedEntry::new(
+                PathBuf::from("apt:clean"),
+                size,
+                Category::LinuxSpecific,
+                SafetyLevel::Safe,
+                format!("APT package cache ({count} packages)"),
+            )
+            .with_count(count),
+        ]
     }
 }
 
 /// Clean APT cache via `apt clean`.
-pub fn clean_apt() -> Result<(), std::io::Error> {
-    let status = std::process::Command::new("sudo")
-        .args(["apt", "clean"])
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other("apt clean failed"))
-    }
+pub fn clean_apt() -> std::io::Result<()> {
+    sudo(&["apt-get", "clean"])
 }
 
 pub struct DnfCacheRule;
@@ -182,27 +135,22 @@ impl CleanupRule for DnfCacheRule {
         if size == 0 {
             return Vec::new();
         }
-        vec![ScannedEntry {
-            path: PathBuf::from("dnf:clean"),
-            size,
-            category: Category::LinuxSpecific,
-            safety: SafetyLevel::Safe,
-            description: format!("DNF package cache ({count} packages)"),
-            item_count: Some(count),
-        }]
+        vec![
+            ScannedEntry::new(
+                PathBuf::from("dnf:clean"),
+                size,
+                Category::LinuxSpecific,
+                SafetyLevel::Safe,
+                format!("DNF package cache ({count} packages)"),
+            )
+            .with_count(count),
+        ]
     }
 }
 
 /// Clean DNF cache via `dnf clean all`.
-pub fn clean_dnf() -> Result<(), std::io::Error> {
-    let status = std::process::Command::new("sudo")
-        .args(["dnf", "clean", "all"])
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other("dnf clean failed"))
-    }
+pub fn clean_dnf() -> std::io::Result<()> {
+    sudo(&["dnf", "clean", "all"])
 }
 
 pub struct PacmanCacheRule;
@@ -229,39 +177,48 @@ impl CleanupRule for PacmanCacheRule {
         }
 
         // Use synthetic path so cleaner routes to paccache
-        vec![ScannedEntry {
-            path: PathBuf::from("pacman:clean"),
-            size,
-            category: Category::LinuxSpecific,
-            safety: SafetyLevel::Safe,
-            description: format!("Pacman package cache ({count} packages)"),
-            item_count: Some(count),
-        }]
+        vec![
+            ScannedEntry::new(
+                PathBuf::from("pacman:clean"),
+                size,
+                Category::LinuxSpecific,
+                SafetyLevel::Safe,
+                format!("Pacman package cache ({count} packages)"),
+            )
+            .with_count(count),
+        ]
     }
 }
 
 /// Clean pacman cache via paccache (keeps last 2 versions).
-pub fn clean_pacman() -> Result<(), std::io::Error> {
-    // Try paccache first (from pacman-contrib, keeps last 2 versions)
-    let status = std::process::Command::new("paccache")
-        .args(["-r", "-k", "2"])
-        .status();
+pub fn clean_pacman() -> std::io::Result<()> {
+    // `paccache` is in pacman-contrib. Without it, `-Sc` drops the packages of
+    // programs no longer installed.
+    sudo(&["paccache", "-r", "-k", "2"]).or_else(|_| sudo(&["pacman", "-Sc", "--noconfirm"]))
+}
 
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        _ => {
-            // Fallback: pacman -Sc (clears uninstalled package cache)
-            let status = std::process::Command::new("sudo")
-                .args(["pacman", "-Sc", "--noconfirm"])
-                .status()?;
-
-            if status.success() {
-                Ok(())
+/// Run a command as root, without asking for a password.
+///
+/// The question would come up under a progress display, or with nobody there
+/// to answer it, and the clean would wait forever.
+fn sudo(args: &[&str]) -> std::io::Result<()> {
+    let command: Vec<&str> = if crate::sys::is_superuser() {
+        args.to_vec()
+    } else {
+        ["sudo", "-n"].iter().chain(args).copied().collect()
+    };
+    crate::util::run_checked(&command, std::time::Duration::from_mins(10))
+        .map(|_| ())
+        .map_err(|e| {
+            if e.to_string().contains("password is required") {
+                std::io::Error::other(format!(
+                    "needs root: run `sudo -v` first, or `sudo {}`",
+                    args.join(" ")
+                ))
             } else {
-                Err(std::io::Error::other("pacman cache cleanup failed"))
+                e
             }
-        }
-    }
+        })
 }
 
 pub struct ZyppCacheRule;
@@ -305,17 +262,12 @@ impl CleanupRule for SnapCacheRule {
         // Snap download cache
         let snap_cache = PathBuf::from("/var/lib/snapd/cache");
         if snap_cache.exists() && std::fs::read_dir(&snap_cache).is_ok() {
-            let size = walker::dir_size(&snap_cache);
-            if size > 0 {
-                entries.push(ScannedEntry {
-                    path: snap_cache,
-                    size,
-                    category: Category::LinuxSpecific,
-                    safety: SafetyLevel::Safe,
-                    description: "Snap download cache".to_owned(),
-                    item_count: None,
-                });
-            }
+            entries.extend(ScannedEntry::measured(
+                snap_cache,
+                Category::LinuxSpecific,
+                SafetyLevel::Safe,
+                "Snap download cache",
+            ));
         }
 
         // Disabled snap revisions in /snap/*/
@@ -354,19 +306,12 @@ impl CleanupRule for SnapCacheRule {
                         }
 
                         let rev_path = rev_entry.path();
-                        let size = walker::dir_size(&rev_path);
-                        if size > 0 {
-                            entries.push(ScannedEntry {
-                                path: rev_path,
-                                size,
-                                category: Category::LinuxSpecific,
-                                safety: SafetyLevel::Caution,
-                                description: format!(
-                                    "Snap old revision: {snap_name} rev {rev_name}"
-                                ),
-                                item_count: None,
-                            });
-                        }
+                        entries.extend(ScannedEntry::measured(
+                            rev_path,
+                            Category::LinuxSpecific,
+                            SafetyLevel::Caution,
+                            format!("Snap old revision: {snap_name} rev {rev_name}"),
+                        ));
                     }
                 }
             }
@@ -409,14 +354,13 @@ impl CleanupRule for FlatpakCacheRule {
                 let size = walker::dir_size(&cache_dir);
                 if size > 0 {
                     let app_name = app_entry.file_name().to_string_lossy().to_string();
-                    entries.push(ScannedEntry {
-                        path: cache_dir,
+                    entries.push(ScannedEntry::new(
+                        cache_dir,
                         size,
-                        category: Category::LinuxSpecific,
-                        safety: SafetyLevel::Safe,
-                        description: format!("Flatpak cache: {app_name}"),
-                        item_count: None,
-                    });
+                        Category::LinuxSpecific,
+                        SafetyLevel::Safe,
+                        format!("Flatpak cache: {app_name}"),
+                    ));
                 }
             }
         }
@@ -446,8 +390,7 @@ impl CleanupRule for OldKernelsRule {
 
         // Get the running kernel version from CLI cache or fallback
         let running_kernel = crate::scanner::cli_cache::get("uname_r")
-            .map(|r| r.stdout.trim().to_owned())
-            .unwrap_or_default();
+            .map_or_else(String::new, |r| r.stdout.trim().to_owned());
 
         if running_kernel.is_empty() {
             return Vec::new(); // Can't determine running kernel, skip to be safe
@@ -464,17 +407,12 @@ impl CleanupRule for OldKernelsRule {
                     continue;
                 }
 
-                let size = walker::dir_size(&path);
-                if size > 0 {
-                    entries.push(ScannedEntry {
-                        path,
-                        size,
-                        category: Category::LinuxSpecific,
-                        safety: SafetyLevel::Danger,
-                        description: format!("Old kernel modules: {name}"),
-                        item_count: None,
-                    });
-                }
+                entries.extend(ScannedEntry::measured(
+                    path,
+                    Category::LinuxSpecific,
+                    SafetyLevel::Danger,
+                    format!("Old kernel modules: {name}"),
+                ));
             }
         }
 
@@ -510,76 +448,13 @@ impl CleanupRule for OldKernelsRule {
                 if let Ok(meta) = path.metadata() {
                     let size = meta.len();
                     if size > 0 {
-                        entries.push(ScannedEntry {
+                        entries.push(ScannedEntry::new(
                             path,
                             size,
-                            category: Category::LinuxSpecific,
-                            safety: SafetyLevel::Danger,
-                            description: format!("Old kernel file: {name}"),
-                            item_count: None,
-                        });
-                    }
-                }
-            }
-        }
-
-        entries
-    }
-}
-
-// --- Linux installer files in Downloads ---
-
-pub struct LinuxInstallerRule;
-
-impl CleanupRule for LinuxInstallerRule {
-    fn name(&self) -> &'static str {
-        "Linux installer files"
-    }
-
-    fn category(&self) -> Category {
-        Category::LinuxSpecific
-    }
-
-    fn scan(&self, _config: &Config) -> Vec<ScannedEntry> {
-        let home = dirs::home_dir().unwrap_or_default();
-        let downloads_dir = home.join("Downloads");
-
-        if !downloads_dir.exists() {
-            return Vec::new();
-        }
-
-        let extensions = [".deb", ".rpm", ".appimage", ".flatpakref", ".snap"];
-        let mut entries = Vec::new();
-
-        if let Ok(read_dir) = std::fs::read_dir(&downloads_dir) {
-            for entry in read_dir.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase();
-                if extensions.iter().any(|ext| name.ends_with(ext))
-                    && let Ok(meta) = path.metadata()
-                {
-                    let size = meta.len();
-                    if size > 0 {
-                        let file_name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string();
-                        entries.push(ScannedEntry {
-                            path,
-                            size,
-                            category: Category::LinuxSpecific,
-                            safety: SafetyLevel::Caution,
-                            description: format!("Installer: {file_name}"),
-                            item_count: None,
-                        });
+                            Category::LinuxSpecific,
+                            SafetyLevel::Danger,
+                            format!("Old kernel file: {name}"),
+                        ));
                     }
                 }
             }
@@ -614,14 +489,16 @@ impl CleanupRule for SystemdCoredumpRule {
             return Vec::new();
         }
 
-        vec![ScannedEntry {
-            path: coredump_dir,
-            size,
-            category: Category::LinuxSpecific,
-            safety: SafetyLevel::Safe,
-            description: format!("systemd coredumps ({count} files)"),
-            item_count: Some(count),
-        }]
+        vec![
+            ScannedEntry::new(
+                coredump_dir,
+                size,
+                Category::LinuxSpecific,
+                SafetyLevel::Safe,
+                format!("systemd coredumps ({count} files)"),
+            )
+            .with_count(count),
+        ]
     }
 }
 
@@ -647,25 +524,19 @@ fn scan_system_dir(
         return Vec::new();
     }
 
-    vec![ScannedEntry {
-        path: dir.clone(),
-        size,
-        category,
-        safety,
-        description: format!("{description} ({count} items)"),
-        item_count: Some(count),
-    }]
+    vec![
+        ScannedEntry::new(
+            dir.clone(),
+            size,
+            category,
+            safety,
+            format!("{description} ({count} items)"),
+        )
+        .with_count(count),
+    ]
 }
 
 // --- Steam on Linux ---
-
-cache_rule!(
-    SteamShaderCacheRule,
-    "Steam shader cache",
-    Category::LinuxSpecific,
-    SafetyLevel::Safe,
-    ".local/share/Steam/steamapps/shadercache"
-);
 
 pub struct SteamCompatDataRule;
 
@@ -699,14 +570,13 @@ impl CleanupRule for SteamCompatDataRule {
                 let size = walker::dir_size(&path);
                 if size > 50_000_000 {
                     // Only report prefixes > 50 MiB
-                    entries.push(ScannedEntry {
+                    entries.push(ScannedEntry::new(
                         path,
                         size,
-                        category: Category::LinuxSpecific,
-                        safety: SafetyLevel::Caution,
-                        description: format!("Proton prefix: app {name}"),
-                        item_count: None,
-                    });
+                        Category::LinuxSpecific,
+                        SafetyLevel::Danger,
+                        format!("Proton prefix: app {name}"),
+                    ));
                 }
             }
         }
@@ -717,60 +587,13 @@ impl CleanupRule for SteamCompatDataRule {
 
 // --- AUR helper caches ---
 
-cache_rule!(
-    ParuCacheRule,
-    "paru AUR cache",
-    Category::LinuxSpecific,
-    SafetyLevel::Safe,
-    ".cache/paru"
-);
-
-cache_rule!(
-    YayCacheRule,
-    "yay AUR cache",
-    Category::LinuxSpecific,
-    SafetyLevel::Safe,
-    ".cache/yay"
-);
-
 // --- Playwright/Electron cached browsers ---
-
-cache_rule!(
-    PlaywrightCacheRule,
-    "Playwright browsers",
-    Category::LinuxSpecific,
-    SafetyLevel::Safe,
-    ".cache/ms-playwright"
-);
-
-cache_rule!(
-    ElectronCacheRule,
-    "Electron framework cache",
-    Category::LinuxSpecific,
-    SafetyLevel::Safe,
-    ".cache/electron"
-);
 
 // --- GPU shader caches ---
 
-cache_rule!(
-    NvidiaCacheRule,
-    "NVIDIA shader cache",
-    Category::LinuxSpecific,
-    SafetyLevel::Safe,
-    ".cache/nvidia",
-    ".nv/ComputeCache"
-);
-
-cache_rule!(
-    RadeonShaderRule,
-    "AMD RADV shader cache",
-    Category::LinuxSpecific,
-    SafetyLevel::Safe,
-    ".cache/radv_builtin_shaders"
-);
-
 // --- Wine ---
+// A prefix is a whole Windows disk: installed programs, their settings, and
+// the saves of games that do not sync them.
 
 pub struct WinePrefixRule;
 
@@ -790,17 +613,12 @@ impl CleanupRule for WinePrefixRule {
         // Default wine prefix
         let wine_dir = home.join(".wine");
         if wine_dir.exists() {
-            let size = walker::dir_size(&wine_dir);
-            if size > 0 {
-                entries.push(ScannedEntry {
-                    path: wine_dir,
-                    size,
-                    category: Category::LinuxSpecific,
-                    safety: SafetyLevel::Caution,
-                    description: "Wine default prefix".to_owned(),
-                    item_count: None,
-                });
-            }
+            entries.extend(ScannedEntry::measured(
+                wine_dir,
+                Category::LinuxSpecific,
+                SafetyLevel::Danger,
+                "Wine default prefix",
+            ));
         }
 
         // Bottles (Flatpak wine manager)
@@ -809,31 +627,28 @@ impl CleanupRule for WinePrefixRule {
             let size = walker::dir_size(&bottles_dir);
             if size > 0 {
                 let (_, count) = walker::dir_size_and_count(&bottles_dir);
-                entries.push(ScannedEntry {
-                    path: bottles_dir,
-                    size,
-                    category: Category::LinuxSpecific,
-                    safety: SafetyLevel::Caution,
-                    description: format!("Bottles wine prefixes ({count} items)"),
-                    item_count: Some(count),
-                });
+                entries.push(
+                    ScannedEntry::new(
+                        bottles_dir,
+                        size,
+                        Category::LinuxSpecific,
+                        SafetyLevel::Danger,
+                        format!("Bottles wine prefixes ({count} items)"),
+                    )
+                    .with_count(count),
+                );
             }
         }
 
         // Lutris
         let lutris_dir = home.join(".local/share/lutris");
         if lutris_dir.exists() {
-            let size = walker::dir_size(&lutris_dir);
-            if size > 0 {
-                entries.push(ScannedEntry {
-                    path: lutris_dir,
-                    size,
-                    category: Category::LinuxSpecific,
-                    safety: SafetyLevel::Caution,
-                    description: "Lutris gaming data".to_owned(),
-                    item_count: None,
-                });
-            }
+            entries.extend(ScannedEntry::measured(
+                lutris_dir,
+                Category::LinuxSpecific,
+                SafetyLevel::Danger,
+                "Lutris gaming data",
+            ));
         }
 
         entries
@@ -851,21 +666,9 @@ pub fn rules() -> Vec<Box<dyn CleanupRule>> {
         Box::new(ZyppCacheRule),
         Box::new(SnapCacheRule),
         Box::new(FlatpakCacheRule),
-        Box::new(XdgThumbnailRule),
-        Box::new(XdgFontCacheRule),
-        Box::new(MesaShaderRule),
-        Box::new(ManCacheRule),
         Box::new(OldKernelsRule),
-        Box::new(LinuxInstallerRule),
         Box::new(SystemdCoredumpRule),
-        Box::new(SteamShaderCacheRule),
         Box::new(SteamCompatDataRule),
-        Box::new(ParuCacheRule),
-        Box::new(YayCacheRule),
-        Box::new(PlaywrightCacheRule),
-        Box::new(ElectronCacheRule),
-        Box::new(NvidiaCacheRule),
-        Box::new(RadeonShaderRule),
         Box::new(WinePrefixRule),
     ]
 }

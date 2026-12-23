@@ -7,7 +7,6 @@ use sysinfo::Disks;
 use crate::cleaner;
 use crate::config::Config;
 use crate::platform;
-use crate::rules::RuleEngine;
 use crate::scanner::entry::SafetyLevel;
 use crate::util;
 
@@ -113,19 +112,14 @@ fn run_auto_clean(config: &Config) {
         return;
     }
 
-    let engine = RuleEngine::new(config);
-
-    // Scan configured auto-clean categories
-    let mut all_entries = Vec::new();
-    for cat in &categories {
-        if config.is_category_enabled(*cat) {
-            let result = engine.scan_category(*cat, config, None);
-            all_entries.extend(result.entries);
-        }
-    }
-
-    // Filter to only Safe items
-    let safe_entries: Vec<_> = all_entries
+    // One scan for all categories: scanned one by one, overlapping entries
+    // would each be counted and cleaned.
+    let categories: Vec<_> = categories
+        .into_iter()
+        .filter(|c| config.is_category_enabled(*c))
+        .collect();
+    let safe_entries: Vec<_> = crate::scanner::scan(config, Some(&categories), false)
+        .entries
         .into_iter()
         .filter(|e| e.safety == SafetyLevel::Safe)
         .collect();
@@ -146,7 +140,7 @@ fn run_auto_clean(config: &Config) {
         dry_run: false,
         detail: crate::output::Detail::Compact,
         skip_confirm: true,
-        include_unsafe: false,
+        max_safety: SafetyLevel::Safe,
         action: cleaner::CleanAction::Delete,
         config: config.clone(),
     };

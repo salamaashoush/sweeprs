@@ -84,14 +84,13 @@ impl CleanupRule for ClaudeCodeVersionsRule {
                 continue;
             }
 
-            entries.push(ScannedEntry {
+            entries.push(ScannedEntry::new(
                 path,
                 size,
-                category: Category::AiTools,
-                safety: SafetyLevel::Safe,
-                description: format!("Claude Code {name} (superseded by {active})"),
-                item_count: None,
-            });
+                Category::AiTools,
+                SafetyLevel::Safe,
+                format!("Claude Code {name} (superseded by {active})"),
+            ));
         }
 
         entries
@@ -118,33 +117,25 @@ impl CleanupRule for ClaudeDesktopVmRule {
         // after the guest frees the space internally.
         let bundles = support.join("vm_bundles");
         if bundles.exists() {
-            let size = walker::dir_size(&bundles);
-            if size > 0 {
-                entries.push(ScannedEntry {
-                    path: bundles,
-                    size,
-                    category: Category::AiTools,
-                    safety: SafetyLevel::Caution,
-                    description:
-                        "Claude Desktop VM image (re-downloaded on next sandboxed session)"
-                            .to_owned(),
-                    item_count: None,
-                });
-            }
+            entries.extend(ScannedEntry::measured(
+                bundles,
+                Category::AiTools,
+                SafetyLevel::Caution,
+                "Claude Desktop VM image (re-downloaded on next sandboxed session)",
+            ));
         }
 
         let vm_sdk = support.join("claude-code-vm");
         if vm_sdk.exists() {
             let size = walker::dir_size(&vm_sdk);
             if size > MIN_SIZE {
-                entries.push(ScannedEntry {
-                    path: vm_sdk,
+                entries.push(ScannedEntry::new(
+                    vm_sdk,
                     size,
-                    category: Category::AiTools,
-                    safety: SafetyLevel::Caution,
-                    description: "Claude Desktop VM guest SDK".to_owned(),
-                    item_count: None,
-                });
+                    Category::AiTools,
+                    SafetyLevel::Caution,
+                    "Claude Desktop VM guest SDK",
+                ));
             }
         }
 
@@ -189,14 +180,13 @@ impl CleanupRule for ClaudeCachesRule {
             if size < MIN_SIZE {
                 continue;
             }
-            entries.push(ScannedEntry {
+            entries.push(ScannedEntry::new(
                 path,
                 size,
-                category: Category::AiTools,
-                safety: SafetyLevel::Safe,
-                description: description.to_owned(),
-                item_count: None,
-            });
+                Category::AiTools,
+                SafetyLevel::Safe,
+                description.to_owned(),
+            ));
         }
 
         entries
@@ -268,14 +258,13 @@ impl CleanupRule for AgentCliDataRule {
                 continue;
             }
 
-            entries.push(ScannedEntry {
+            entries.push(ScannedEntry::new(
                 path,
                 size,
-                category: Category::AiTools,
-                safety: SafetyLevel::Caution,
-                description: description.to_owned(),
-                item_count: None,
-            });
+                Category::AiTools,
+                SafetyLevel::Caution,
+                description.to_owned(),
+            ));
         }
 
         entries

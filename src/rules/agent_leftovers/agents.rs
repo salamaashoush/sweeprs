@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::scanner::walker;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -145,8 +146,7 @@ impl Parsed {
             agent,
             id: self.id.unwrap_or_else(|| {
                 path.file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+                    .map_or_default(|s| s.to_string_lossy().into_owned())
             }),
             title: self.title,
             last_active,
@@ -195,8 +195,7 @@ impl Recorder<'_> {
 
 fn dir_name(dir: &Path) -> String {
     dir.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .map_or_default(|n| n.to_string_lossy().into_owned())
 }
 
 fn short_title(text: &str) -> String {
@@ -229,16 +228,13 @@ fn str_of<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
 }
 
 fn strings(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    value.and_then(Value::as_array).map_or_default(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    })
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -262,14 +258,8 @@ fn json_lines(path: &Path, markers: &[&str]) -> Vec<Value> {
         .collect()
 }
 
-fn children(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir)
-        .map(|read_dir| read_dir.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default()
-}
-
 fn files_with_extension(dir: &Path, extension: &str) -> Vec<PathBuf> {
-    children(dir)
+    walker::children(dir)
         .into_iter()
         .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == extension))
         .collect()
@@ -337,14 +327,14 @@ fn codex_units(units: &mut Vec<Unit>) {
 /// Gemini CLI: `tmp/<project>/chats/*.jsonl` (older: `*.json`), subagents in
 /// `chats/<parent>/`; the project's root is in `tmp/<project>/.project_root`.
 fn gemini_units(units: &mut Vec<Unit>) {
-    for project in children(&gemini_home().join("tmp")) {
+    for project in walker::children(&gemini_home().join("tmp")) {
         let project_root = std::fs::read_to_string(project.join(".project_root"))
             .ok()
             .map(|root| PathBuf::from(root.trim()));
         let chats = project.join("chats");
         let mut files = files_with_extension(&chats, "jsonl");
         files.extend(files_with_extension(&chats, "json"));
-        for sub in children(&chats).into_iter().filter(|p| p.is_dir()) {
+        for sub in walker::children(&chats).into_iter().filter(|p| p.is_dir()) {
             files.extend(files_with_extension(&sub, "jsonl"));
         }
         for path in files {
@@ -364,13 +354,13 @@ fn qwen_units(units: &mut Vec<Unit>) {
     let qwen_runtime = std::env::var_os("QWEN_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
         .map_or_else(qwen_home, PathBuf::from);
-    for project in children(&qwen_runtime.join("projects")) {
+    for project in walker::children(&qwen_runtime.join("projects")) {
         let mut files = files_with_extension(&project.join("chats"), "jsonl");
         files.extend(files_with_extension(
             &project.join("chats/archive"),
             "jsonl",
         ));
-        for sub in children(&project.join("subagents")) {
+        for sub in walker::children(&project.join("subagents")) {
             files.extend(files_with_extension(&sub, "jsonl"));
         }
         for path in files {
@@ -382,7 +372,7 @@ fn qwen_units(units: &mut Vec<Unit>) {
 /// opencode: `opencode*.db` (SQLite, 1.2 on), and `storage/` JSON before that.
 fn opencode_units(units: &mut Vec<Unit>) {
     let opencode = xdg_data().join("opencode");
-    let mut databases: Vec<PathBuf> = children(&opencode)
+    let mut databases: Vec<PathBuf> = walker::children(&opencode)
         .into_iter()
         .filter(|p| {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
@@ -441,7 +431,7 @@ fn cline_units(units: &mut Vec<Unit>) {
                     Some((id, (cwd, title)))
                 })
                 .collect();
-        for task in children(&root.join("tasks")) {
+        for task in walker::children(&root.join("tasks")) {
             let messages = task.join("ui_messages.json");
             if !messages.is_file() {
                 continue;
@@ -457,8 +447,11 @@ fn cline_session_units(units: &mut Vec<Unit>) {
     let cline_sessions = std::env::var_os("CLINE_SESSION_DATA_DIR")
         .filter(|v| !v.is_empty())
         .map_or_else(|| cline_data().join("sessions"), PathBuf::from);
-    for dir in children(&cline_sessions).into_iter().filter(|p| p.is_dir()) {
-        let stamp_paths: Vec<PathBuf> = children(&dir)
+    for dir in walker::children(&cline_sessions)
+        .into_iter()
+        .filter(|p| p.is_dir())
+    {
+        let stamp_paths: Vec<PathBuf> = walker::children(&dir)
             .into_iter()
             .filter(|p| p.to_string_lossy().ends_with(".messages.json"))
             .collect();
@@ -483,7 +476,7 @@ fn roo_units(units: &mut Vec<Unit>) {
         roo_roots.push(home.join(".vscode-mock/global-storage"));
     }
     for root in roo_roots {
-        for task in children(&root.join("tasks")) {
+        for task in walker::children(&root.join("tasks")) {
             let messages = task.join("ui_messages.json");
             if messages.is_file() {
                 units.push(Unit::file(messages, Kind::RooTask));
@@ -1064,7 +1057,7 @@ fn parse_cline_session(dir: &Path, bases: &[PathBuf]) -> Parsed {
         bases,
         parsed: &mut parsed,
     };
-    for file in children(dir)
+    for file in walker::children(dir)
         .into_iter()
         .filter(|p| p.to_string_lossy().ends_with(".messages.json"))
     {

@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use crate::cleaner;
 use crate::config::Config;
-use crate::scanner::entry::{SafetyLevel, ScannedEntry};
+use crate::in_use;
+use crate::scanner::entry::ScannedEntry;
 use crate::virtual_entry;
-use crate::{guard, in_use, journal};
 
 enum Update {
     Started(usize),
@@ -50,7 +50,10 @@ pub struct DeletionJob {
 }
 
 impl DeletionJob {
-    pub fn start(entries: Vec<ScannedEntry>, config: Config) -> Self {
+    pub fn start(entries: &[ScannedEntry], config: Config) -> Self {
+        let order: Vec<&ScannedEntry> = entries.iter().collect();
+        let (nested, outer) = cleaner::nested_first(&order);
+        let entries: Vec<ScannedEntry> = nested.into_iter().chain(outer).cloned().collect();
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let item_progress = Arc::new(AtomicU64::new(0));
@@ -189,42 +192,10 @@ fn delete_one(
     open_files: Option<&in_use::OpenFiles>,
     progress: &AtomicU64,
 ) -> (u64, Option<String>) {
-    if entry.safety == SafetyLevel::Error {
-        return (0, Some("kept by its rule".to_owned()));
-    }
-
-    if virtual_entry::is_virtual(&entry.path) {
-        let path = entry.path.display().to_string();
-        return match virtual_entry::clean(&path, config, config.git_gc_timeout()) {
-            Ok(freed) => {
-                let freed = freed.unwrap_or(entry.size);
-                journal::record(entry, freed);
-                (freed, None)
-            }
-            Err(e) => (0, Some(e.to_string())),
-        };
-    }
-
-    if cleaner::needs_root(&entry.path) {
-        return (0, Some("requires sudo".to_owned()));
-    }
-    if !entry.path.exists() {
-        return (0, None);
-    }
-    // Checked before any part goes: the parts are deleted ahead of the root.
-    if let Err(refusal) = guard::check(&entry.path) {
-        return (0, Some(refusal.to_string()));
-    }
-    if let Some(open) = open_files.and_then(|files| files.held_under(&entry.path)) {
-        return (0, Some(format!("in use: {} is open", open.display())));
-    }
-
-    let result = delete_in_parts(&entry.path, progress);
-    let freed = cleaner::measure_freed(entry, &result);
-    if freed > 0 {
-        journal::record(entry, freed);
-    }
-    (freed, result.err().map(|e| e.to_string()))
+    let outcome = cleaner::clean_entry(entry, config, open_files, &|path| {
+        delete_in_parts(path, progress)
+    });
+    (outcome.freed, outcome.error.or(outcome.kept))
 }
 
 /// Parts a directory is split into so its deletion can report progress.
@@ -284,7 +255,7 @@ fn delete_in_parts(path: &std::path::Path, progress: &AtomicU64) -> std::io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scanner::entry::Category;
+    use crate::scanner::entry::{Category, SafetyLevel};
 
     fn entry(path: PathBuf, size: u64) -> ScannedEntry {
         ScannedEntry {
@@ -297,6 +268,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn wait(job: &mut DeletionJob) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !job.is_finished() {
@@ -306,16 +278,17 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn deletes_in_the_background_and_reports_each_item() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let cache = tmp.path().join("cache");
         std::fs::create_dir(&cache).expect("cache");
         std::fs::write(cache.join("blob"), vec![0u8; 8192]).expect("blob");
-        let privileged = PathBuf::from("/Library/Logs/acme");
+        let privileged = PathBuf::from("/usr/lib/acme");
 
         let mut job = DeletionJob::start(
-            vec![entry(cache.clone(), 8192), entry(privileged.clone(), 10)],
+            &[entry(cache.clone(), 8192), entry(privileged.clone(), 10)],
             Config::default(),
         );
         wait(&mut job);
@@ -346,6 +319,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Update::Done)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_tree_is_deleted_in_parts_without_following_symlinks_out_of_it() {
         let tmp = tempfile::tempdir().expect("tempdir");

@@ -3,12 +3,12 @@ use rayon::prelude::*;
 use crate::config::Config;
 use crate::rules::CleanupRule;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
-use crate::scanner::project_index::PROJECT_INDEX;
+use crate::scanner::project_index;
 use crate::scanner::walker;
 
 /// Scan for test and coverage artifacts within discovered projects.
 ///
-/// Uses the shared `PROJECT_INDEX` to avoid redundant directory walks.
+/// Uses the shared project index to avoid redundant directory walks.
 /// Finds `pytest_cache`, `mypy_cache`, `ruff_cache`, htmlcov, `nyc_output`, and
 /// coverage directories.
 pub struct TestArtifactsRule;
@@ -35,11 +35,11 @@ impl CleanupRule for TestArtifactsRule {
 
         // Collect all matching directories
         for pattern in patterns {
-            all_dirs.extend(PROJECT_INDEX.find_dirs_by_name(pattern));
+            all_dirs.extend(project_index::current().find_dirs_by_name(pattern));
         }
 
         // Special handling for 'coverage' - only in JS projects
-        for path in PROJECT_INDEX.find_dirs_by_name("coverage") {
+        for path in project_index::current().find_dirs_by_name("coverage") {
             if let Some(parent) = path.parent()
                 && parent.join("package.json").exists()
             {
@@ -63,14 +63,13 @@ impl CleanupRule for TestArtifactsRule {
                         .to_string_lossy()
                         .to_string();
 
-                    Some(ScannedEntry {
-                        path: path.clone(),
+                    Some(ScannedEntry::new(
+                        path.clone(),
                         size,
-                        category: Category::BuildArtifact,
-                        safety: SafetyLevel::Safe,
-                        description: format!("{dir_name}/"),
-                        item_count: None,
-                    })
+                        Category::BuildArtifact,
+                        SafetyLevel::Safe,
+                        format!("{dir_name}/"),
+                    ))
                 } else {
                     None
                 }

@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use crate::config::Config;
 use crate::rules::CleanupRule;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
-use crate::scanner::project_index::PROJECT_INDEX;
+use crate::scanner::project_index;
 use crate::scanner::walker;
 use crate::util::{self, CommandOutcome};
 
@@ -35,7 +35,7 @@ impl CleanupRule for GitLfsCacheRule {
     }
 
     fn scan(&self, _config: &Config) -> Vec<ScannedEntry> {
-        PROJECT_INDEX
+        project_index::current()
             .object_stores()
             .par_iter()
             .filter_map(|store| {
@@ -43,14 +43,13 @@ impl CleanupRule for GitLfsCacheRule {
                 if lfs_objects.exists() {
                     let size = walker::dir_size(&lfs_objects);
                     if size > LFS_SIZE_THRESHOLD {
-                        return Some(ScannedEntry {
-                            path: lfs_objects,
+                        return Some(ScannedEntry::new(
+                            lfs_objects,
                             size,
-                            category: Category::BuildArtifact,
-                            safety: SafetyLevel::Caution,
-                            description: "Git LFS cache".to_owned(),
-                            item_count: None,
-                        });
+                            Category::BuildArtifact,
+                            SafetyLevel::Caution,
+                            "Git LFS cache",
+                        ));
                     }
                 }
                 None
@@ -303,7 +302,7 @@ impl CleanupRule for GitGcRule {
     fn scan(&self, config: &Config) -> Vec<ScannedEntry> {
         let min_reclaim = config.categories.git_gc_min_reclaim;
 
-        PROJECT_INDEX
+        project_index::current()
             .object_stores()
             .par_iter()
             .filter_map(|store| {
@@ -345,14 +344,13 @@ impl CleanupRule for GitGcRule {
                     detail.push(format!("{} packs", stats.packs));
                 }
 
-                Some(ScannedEntry {
-                    path: PathBuf::from(format!("git-gc:{}", store.display())),
-                    size: reclaimable,
-                    category: Category::BuildArtifact,
-                    safety: SafetyLevel::Caution,
-                    description: format!("Git gc: {repo_name} ({})", detail.join(", ")),
-                    item_count: None,
-                })
+                Some(ScannedEntry::new(
+                    PathBuf::from(format!("git-gc:{}", store.display())),
+                    reclaimable,
+                    Category::BuildArtifact,
+                    SafetyLevel::Caution,
+                    format!("Git gc: {repo_name} ({})", detail.join(", ")),
+                ))
             })
             .collect()
     }
@@ -378,7 +376,7 @@ impl CleanupRule for GitTempObjectsRule {
     }
 
     fn scan(&self, _config: &Config) -> Vec<ScannedEntry> {
-        PROJECT_INDEX
+        project_index::current()
             .object_stores()
             .par_iter()
             .flat_map(|store| {
@@ -420,14 +418,13 @@ fn stale_temp_files(dir: &Path) -> Vec<ScannedEntry> {
             continue;
         }
 
-        entries.push(ScannedEntry {
-            path: entry.path(),
-            size: meta.len(),
-            category: Category::BuildArtifact,
-            safety: SafetyLevel::Safe,
-            description: "Git leftover from an interrupted repack".to_owned(),
-            item_count: None,
-        });
+        entries.push(ScannedEntry::new(
+            entry.path(),
+            meta.len(),
+            Category::BuildArtifact,
+            SafetyLevel::Safe,
+            "Git leftover from an interrupted repack",
+        ));
     }
     entries
 }
@@ -446,7 +443,7 @@ impl CleanupRule for GitRererecacheRule {
     }
 
     fn scan(&self, _config: &Config) -> Vec<ScannedEntry> {
-        PROJECT_INDEX
+        project_index::current()
             .object_stores()
             .par_iter()
             .filter_map(|store| {
@@ -460,14 +457,13 @@ impl CleanupRule for GitRererecacheRule {
                     return None;
                 }
 
-                Some(ScannedEntry {
-                    path: rr_cache,
+                Some(ScannedEntry::new(
+                    rr_cache,
                     size,
-                    category: Category::BuildArtifact,
-                    safety: SafetyLevel::Safe,
-                    description: "Git rerere cache".to_owned(),
-                    item_count: None,
-                })
+                    Category::BuildArtifact,
+                    SafetyLevel::Safe,
+                    "Git rerere cache",
+                ))
             })
             .collect()
     }

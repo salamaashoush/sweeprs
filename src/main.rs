@@ -8,8 +8,11 @@ mod journal;
 mod monitor;
 mod output;
 mod platform;
+mod process;
+mod removal;
 mod rules;
 mod scanner;
+mod sys;
 mod tui;
 mod util;
 mod virtual_entry;
@@ -18,7 +21,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use yansi::Paint;
 
-use scanner::entry::Category;
+use scanner::entry::{Category, SafetyLevel};
 
 #[derive(Parser)]
 #[command(name = "sweeprs", version, about = "Fast disk cleanup TUI")]
@@ -70,6 +73,9 @@ enum Command {
         /// Actually delete (default is dry-run)
         #[arg(long)]
         force: bool,
+        /// Only list what would be deleted, whatever the config says
+        #[arg(long, conflicts_with = "force")]
+        dry_run: bool,
         /// Skip confirmation prompt
         #[arg(short, long)]
         yes: bool,
@@ -263,12 +269,19 @@ impl CleanTarget {
     }
 }
 
-/// Build an `EntryFilter` from CLI args (merged with config `global_excludes`) and apply it
-/// to a `ScanResult` in place.
+/// Add the CLI's `--exclude` patterns to the configured ones, so the scan drops
+/// what they cover before overlapping entries are merged.
+fn load_config(exclude: &[String]) -> Result<config::Config> {
+    let mut config = config::Config::load()?;
+    config.general.global_excludes.extend_from_slice(exclude);
+    filter::PathExcludes::new(&config.general.global_excludes)?;
+    Ok(config)
+}
+
+/// Build an `EntryFilter` from CLI args and apply it to a `ScanResult` in place.
 fn apply_filter(
     result: &mut scanner::entry::ScanResult,
     filters: &[String],
-    exclude: &[String],
     min_size: Option<String>,
     config: &config::Config,
 ) -> Result<()> {
@@ -277,11 +290,12 @@ fn apply_filter(
         .transpose()?
         .unwrap_or(0);
 
-    // Merge CLI --exclude with config global_excludes
-    let mut all_excludes: Vec<String> = config.general.global_excludes.clone();
-    all_excludes.extend_from_slice(exclude);
+    // A scan already dropped these; a result read with `--load` has not.
+    let excludes = filter::PathExcludes::new(&config.general.global_excludes)?;
+    result.entries.retain(|e| !excludes.covers(&e.path));
+    result.total_size = result.entries.iter().map(|e| e.size).sum();
 
-    let entry_filter = filter::EntryFilter::new(filters, &all_excludes, min_bytes)?;
+    let entry_filter = filter::EntryFilter::new(filters, min_bytes)?;
     if entry_filter.is_active() {
         let kept: Vec<_> = entry_filter
             .apply(&result.entries)
@@ -297,8 +311,7 @@ fn apply_filter(
 fn print_scan_summary(result: &scanner::entry::ScanResult) {
     let duration_str = result
         .scan_duration_secs
-        .map(|d| format!(" in {d:.1}s"))
-        .unwrap_or_default();
+        .map_or_default(|d| format!(" in {d:.1}s"));
     eprintln!(
         "{}",
         format!(
@@ -328,23 +341,17 @@ fn main() -> Result<()> {
             load,
             verbose,
         }) => {
-            let config = config::Config::load()?;
+            let config = load_config(&exclude)?;
+            let json = json || config.general.output_format == "json";
             let mut result = if let Some(ref load_path) = load {
                 let data = std::fs::read_to_string(load_path)?;
                 serde_json::from_str(&data)?
-            } else if json {
-                if let Some(cat) = category {
-                    scanner::scan_category(&config, cat.to_category())?
-                } else {
-                    scanner::scan_all(&config)?
-                }
-            } else if let Some(cat) = category {
-                scanner::scan_category_with_progress(&config, cat.to_category())?
             } else {
-                scanner::scan_all_with_progress(&config)?
+                let named = category.map(|c| [c.to_category()]);
+                scanner::scan(&config, named.as_ref().map(<[_; 1]>::as_slice), !json)
             };
 
-            apply_filter(&mut result, &filters, &exclude, min_size, &config)?;
+            apply_filter(&mut result, &filters, min_size, &config)?;
 
             if let Some(ref save_path) = save {
                 let json_data = serde_json::to_string_pretty(&result)?;
@@ -361,6 +368,7 @@ fn main() -> Result<()> {
         Some(Command::Clean {
             targets,
             force,
+            dry_run,
             yes,
             all,
             filters,
@@ -371,7 +379,7 @@ fn main() -> Result<()> {
             verbose,
             session,
         }) => {
-            let config = config::Config::load()?;
+            let config = load_config(&exclude)?;
             let session = match session.as_deref() {
                 Some("-") => {
                     let mut payload = String::new();
@@ -385,23 +393,11 @@ fn main() -> Result<()> {
                 other => other.map(str::to_owned),
             };
 
-            // Resolve which categories to clean:
-            // 1. CLI args override everything
-            // 2. If no CLI args, use config default_clean_categories
-            // 3. If config is empty too, scan all
+            // CLI targets override the configured defaults; "all" is everything.
             let categories: Option<Vec<Category>> = if targets.is_empty() {
-                // No CLI targets -> use config defaults
-                config.default_clean_categories()
-            } else if targets.iter().any(|t| matches!(t, CleanTarget::All)) {
-                // Explicit "all"
-                None
+                Some(config.default_clean_categories())
             } else {
-                // Specific categories from CLI
-                let cats: Vec<Category> = targets
-                    .iter()
-                    .filter_map(CleanTarget::to_category)
-                    .collect();
-                if cats.is_empty() { None } else { Some(cats) }
+                targets.iter().map(CleanTarget::to_category).collect()
             };
 
             let mut result = match (&session, categories) {
@@ -413,25 +409,19 @@ fn main() -> Result<()> {
                         ..Default::default()
                     }
                 }
-                (None, None) => scanner::scan_all_with_progress(&config)?,
-                (None, Some(cats)) if cats.len() == 1 => {
-                    scanner::scan_category_with_progress(&config, cats[0])?
-                }
-                (None, Some(cats)) => scanner::scan_categories_with_progress(&config, &cats)?,
+                (None, categories) => scanner::scan(&config, categories.as_deref(), true),
             };
 
-            apply_filter(&mut result, &filters, &exclude, min_size, &config)?;
+            apply_filter(&mut result, &filters, min_size, &config)?;
             print_scan_summary(&result);
 
-            // Resolve safety level: CLI --all overrides, then config default_clean_safety
             // Naming a session is the explicit request its Caution items need.
-            let include_unsafe = if all || session.is_some() {
-                true
+            let max_safety = if all {
+                SafetyLevel::Danger
+            } else if session.is_some() {
+                SafetyLevel::Caution
             } else {
-                matches!(
-                    config.general.default_clean_safety.as_str(),
-                    "caution" | "all"
-                )
+                config.default_clean_level()?
             };
 
             // CLI --archive-dir overrides config archive_dir
@@ -450,10 +440,10 @@ fn main() -> Result<()> {
             };
 
             let options = cleaner::CleanOptions {
-                dry_run: !force,
+                dry_run: dry_run || (!force && config.general.cli_dry_run_default),
                 detail: output::Detail::from_verbose(verbose),
                 skip_confirm: yes,
-                include_unsafe,
+                max_safety,
                 action,
                 config: config.clone(),
             };

@@ -121,14 +121,13 @@ impl CleanupRule for SimulatorRuntimeRule {
                     runtime.build,
                     crate::util::human_size(size)
                 );
-                Some(ScannedEntry {
-                    path: PathBuf::from(format!("simctl-runtime:{}", runtime.identifier)),
+                Some(ScannedEntry::new(
+                    PathBuf::from(format!("simctl-runtime:{}", runtime.identifier)),
                     size,
-                    category: Category::Simulator,
-                    safety: SafetyLevel::Caution,
+                    Category::Simulator,
+                    SafetyLevel::Caution,
                     description,
-                    item_count: None,
-                })
+                ))
             })
             .collect()
     }
@@ -204,17 +203,16 @@ fn simctl_unavailable() -> Vec<ScannedEntry> {
         return Vec::new();
     }
 
-    vec![ScannedEntry {
-        path: devices,
-        size: 0,
-        category: Category::Simulator,
-        safety: SafetyLevel::Error,
-        description: format!(
+    vec![ScannedEntry::new(
+        devices,
+        0,
+        Category::Simulator,
+        SafetyLevel::Error,
+        format!(
             "simctl could not be queried -- {} of simulator devices left unexamined",
             crate::util::human_size(size)
         ),
-        item_count: None,
-    }]
+    )]
 }
 
 impl CleanupRule for SimulatorDeviceRule {
@@ -253,18 +251,17 @@ impl CleanupRule for SimulatorDeviceRule {
                     continue;
                 }
 
-                entries.push(ScannedEntry {
-                    path: PathBuf::from(format!("simctl-device:{}", device.udid)),
-                    size: device.size,
-                    category: Category::Simulator,
-                    safety: SafetyLevel::Caution,
-                    description: format!(
+                entries.push(ScannedEntry::new(
+                    PathBuf::from(format!("simctl-device:{}", device.udid)),
+                    device.size,
+                    Category::Simulator,
+                    SafetyLevel::Caution,
+                    format!(
                         "Simulator: {} ({})",
                         device.name,
                         short_runtime(&runtime_id)
                     ),
-                    item_count: None,
-                });
+                ));
             }
         }
 
@@ -276,17 +273,19 @@ impl CleanupRule for SimulatorDeviceRule {
         // unavailable too, and the sweep would take them along unasked.
         if !stale.is_empty() {
             let udids: Vec<&str> = stale.iter().map(|d| d.udid.as_str()).collect();
-            entries.push(ScannedEntry {
-                path: PathBuf::from(format!("simctl-device:{}", udids.join(","))),
-                size: stale.iter().map(|d| d.size).sum(),
-                category: Category::Simulator,
-                safety: SafetyLevel::Safe,
-                description: format!(
-                    "{} unavailable simulator device(s) -- runtime no longer installed",
-                    stale.len()
-                ),
-                item_count: Some(stale.len()),
-            });
+            entries.push(
+                ScannedEntry::new(
+                    PathBuf::from(format!("simctl-device:{}", udids.join(","))),
+                    stale.iter().map(|d| d.size).sum(),
+                    Category::Simulator,
+                    SafetyLevel::Safe,
+                    format!(
+                        "{} unavailable simulator device(s) -- runtime no longer installed",
+                        stale.len()
+                    ),
+                )
+                .with_count(stale.len()),
+            );
         }
 
         entries
@@ -362,25 +361,21 @@ fn scan_avd_dir(dir: &Path) -> Vec<ScannedEntry> {
 
         // An AVD is the `.avd` payload plus a sibling `.ini` registering it.
         // Both go together on delete, so both count toward the size.
-        let size = walker::dir_size(&path)
-            + avd_ini(&path).map_or(0, |i| {
-                use std::os::unix::fs::MetadataExt;
-                i.blocks() * 512
-            });
+        let size =
+            walker::dir_size(&path) + avd_ini(&path).map_or(0, |ini| walker::file_size(&ini));
         if size == 0 {
             continue;
         }
 
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
 
-        entries.push(ScannedEntry {
-            path: path.clone(),
+        entries.push(ScannedEntry::new(
+            path.clone(),
             size,
-            category: Category::Simulator,
-            safety: SafetyLevel::Caution,
-            description: format!("Android AVD: {name}"),
-            item_count: None,
-        });
+            Category::Simulator,
+            SafetyLevel::Caution,
+            format!("Android AVD: {name}"),
+        ));
     }
 
     entries
@@ -388,10 +383,10 @@ fn scan_avd_dir(dir: &Path) -> Vec<ScannedEntry> {
 
 /// The `<name>.ini` that sits beside `<name>.avd` and registers it with the
 /// emulator, if it exists.
-fn avd_ini(avd_path: &Path) -> Option<std::fs::Metadata> {
-    let name = avd_path.file_stem()?;
-    let ini = avd_path.with_file_name(format!("{}.ini", name.to_string_lossy()));
-    ini.metadata().ok()
+fn avd_ini(avd_path: &Path) -> Option<PathBuf> {
+    let name = avd_path.file_stem()?.to_string_lossy();
+    let ini = avd_path.with_file_name(format!("{name}.ini"));
+    ini.is_file().then_some(ini)
 }
 
 /// Remove the `.ini` registering an AVD that has just been deleted.
@@ -399,11 +394,7 @@ fn avd_ini(avd_path: &Path) -> Option<std::fs::Metadata> {
 /// The emulator enumerates AVDs from these files, so an `.ini` left behind
 /// makes `emulator -list-avds` offer a device that can no longer launch.
 pub fn remove_avd_ini(avd_path: &Path) {
-    let Some(name) = avd_path.file_stem() else {
-        return;
-    };
-    let ini = avd_path.with_file_name(format!("{}.ini", name.to_string_lossy()));
-    if ini.is_file() {
+    if let Some(ini) = avd_ini(avd_path) {
         let _ = std::fs::remove_file(ini);
     }
 }
@@ -453,14 +444,13 @@ impl CleanupRule for AndroidSystemImageRule {
                     .collect::<Vec<_>>()
                     .join(" ");
 
-                entries.push(ScannedEntry {
-                    path: image,
+                entries.push(ScannedEntry::new(
+                    image,
                     size,
-                    category: Category::Simulator,
-                    safety: SafetyLevel::Caution,
-                    description: format!("Android system image: {label}"),
-                    item_count: None,
-                });
+                    Category::Simulator,
+                    SafetyLevel::Caution,
+                    format!("Android system image: {label}"),
+                ));
             }
         }
 

@@ -4,26 +4,26 @@
 //! users' files, live IPC endpoints and the directory's own permissions all
 //! live there. Rules that clean them offer each item inside, never the root.
 
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::time::SystemTime;
 
+use rayon::prelude::*;
+
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
+use crate::scanner::walker;
+use crate::sys::{self, Kind, Stat};
 
 pub struct Contents<'a> {
     pub category: Category,
     pub safety: SafetyLevel,
     pub description: &'a str,
-    /// Offer only items nothing inside has been modified since; `None` takes any age.
+    /// Offer only items nothing inside has been changed since, and that
+    /// nothing listens in; `None` takes everything.
     pub untouched_since: Option<SystemTime>,
 }
 
 impl Contents<'_> {
     pub fn push(&self, entries: &mut Vec<ScannedEntry>, dir: &Path) {
-        self.push_as(entries, dir, nix::unistd::getuid().as_raw());
-    }
-
-    fn push_as(&self, entries: &mut Vec<ScannedEntry>, dir: &Path, uid: u32) {
         let Ok(read_dir) = std::fs::read_dir(dir) else {
             return;
         };
@@ -31,50 +31,52 @@ impl Contents<'_> {
             .flatten()
             .filter_map(|item| {
                 let path = item.path();
-                let size = removable_size(&path, self.untouched_since, uid)?;
-                Some(ScannedEntry {
+                let size = match self.untouched_since {
+                    Some(since) => removable_size(&path, since)?,
+                    None => Some(walker::dir_size(&path)).filter(|size| *size > 0)?,
+                };
+                Some(ScannedEntry::new(
                     path,
                     size,
-                    category: self.category,
-                    safety: self.safety,
-                    description: self.description.to_owned(),
-                    item_count: None,
-                })
+                    self.category,
+                    self.safety,
+                    self.description.to_owned(),
+                ))
             })
             .collect();
-        self.name_repeat_producers(&mut found);
+        name_repeat_producers(&mut found);
         entries.append(&mut found);
     }
+}
 
-    /// Name the producer of items that share a stem.
-    ///
-    /// Thousands of `tool-run-x8Kq2Z` directories are one tool that does not
-    /// clean up after itself; saying so is more useful than listing them.
-    fn name_repeat_producers(&self, found: &mut [ScannedEntry]) {
-        const REPEATS: usize = 3;
-        let mut counts: rustc_hash::FxHashMap<String, usize> = rustc_hash::FxHashMap::default();
-        for entry in found.iter() {
-            if let Some(stem) = entry
-                .path
-                .file_name()
-                .and_then(|n| random_suffix_stem(&n.to_string_lossy()))
-            {
-                *counts.entry(stem).or_default() += 1;
-            }
+/// Name the producer of items that share a stem.
+///
+/// Thousands of `tool-run-x8Kq2Z` directories are one tool that does not
+/// clean up after itself; saying so is more useful than listing them.
+pub fn name_repeat_producers(found: &mut [ScannedEntry]) {
+    const REPEATS: usize = 3;
+    let mut counts: rustc_hash::FxHashMap<String, usize> = rustc_hash::FxHashMap::default();
+    for entry in found.iter() {
+        if let Some(stem) = entry
+            .path
+            .file_name()
+            .and_then(|n| random_suffix_stem(&n.to_string_lossy()))
+        {
+            *counts.entry(stem).or_default() += 1;
         }
-        for entry in found.iter_mut() {
-            let Some(stem) = entry
-                .path
-                .file_name()
-                .and_then(|n| random_suffix_stem(&n.to_string_lossy()))
-            else {
-                continue;
-            };
-            if let Some(&count) = counts.get(&stem)
-                && count >= REPEATS
-            {
-                entry.description = format!("{}: {stem}* ({count} left behind)", self.description);
-            }
+    }
+    for entry in found.iter_mut() {
+        let Some(stem) = entry
+            .path
+            .file_name()
+            .and_then(|n| random_suffix_stem(&n.to_string_lossy()))
+        else {
+            continue;
+        };
+        if let Some(&count) = counts.get(&stem)
+            && count >= REPEATS
+        {
+            entry.description = format!("{}: {stem}* ({count} left behind)", entry.description);
         }
     }
 }
@@ -103,28 +105,27 @@ fn random_suffix_stem(name: &str) -> Option<String> {
 /// socket directory keeps the timestamp of the day the daemon started. An item
 /// owned by someone else cannot be removed whole, and a partial removal is
 /// worse than none.
-pub fn removable_size(path: &Path, untouched_since: Option<SystemTime>, uid: u32) -> Option<u64> {
-    let mut total = 0u64;
-    for entry in ignore::WalkBuilder::new(path)
-        .standard_filters(false)
-        .build()
+pub fn removable_size(path: &Path, untouched_since: SystemTime) -> Option<u64> {
+    let size = idle_size(path, &sys::stat(path).ok()?, untouched_since)?;
+    (size > 0).then_some(size)
+}
+
+fn idle_size(path: &Path, stat: &Stat, untouched_since: SystemTime) -> Option<u64> {
+    if !stat.mine
+        || matches!(stat.kind, Kind::Socket | Kind::Endpoint)
+        || stat.changed >= untouched_since
     {
-        let meta = entry.ok()?.path().symlink_metadata().ok()?;
-        let kind = meta.file_type();
-        if kind.is_socket() || kind.is_fifo() || kind.is_char_device() || kind.is_block_device() {
-            return None;
-        }
-        if meta.uid() != uid {
-            return None;
-        }
-        if let Some(cutoff) = untouched_since
-            && meta.modified().ok()? >= cutoff
-        {
-            return None;
-        }
-        total += meta.blocks() * 512;
+        return None;
     }
-    (total > 0).then_some(total)
+    if stat.kind != Kind::Dir {
+        return Some(stat.allocated);
+    }
+    sys::read_dir(path)
+        .ok()?
+        .par_iter()
+        .map(|child| idle_size(&path.join(&child.name), &child.stat, untouched_since))
+        .try_reduce(|| 0, |a, b| Some(a + b))
+        .map(|inside| inside + stat.allocated)
 }
 
 #[cfg(test)]
@@ -134,10 +135,6 @@ mod tests {
 
     use super::*;
 
-    fn uid() -> u32 {
-        nix::unistd::getuid().as_raw()
-    }
-
     fn age(path: &Path, when: SystemTime) {
         std::fs::File::open(path)
             .expect("open")
@@ -145,7 +142,7 @@ mod tests {
             .expect("set mtime");
     }
 
-    fn scan(dir: &Path, untouched_since: Option<SystemTime>, uid: u32) -> Vec<PathBuf> {
+    fn scan(dir: &Path, untouched_since: Option<SystemTime>) -> Vec<PathBuf> {
         let contents = Contents {
             category: Category::SystemJunk,
             safety: SafetyLevel::Caution,
@@ -153,7 +150,7 @@ mod tests {
             untouched_since,
         };
         let mut entries = Vec::new();
-        contents.push_as(&mut entries, dir, uid);
+        contents.push(&mut entries, dir);
         let mut paths: Vec<PathBuf> = entries.into_iter().map(|e| e.path).collect();
         paths.sort();
         paths
@@ -167,12 +164,10 @@ mod tests {
         std::fs::create_dir(dir.join("build")).expect("dir");
         std::fs::write(dir.join("build/out.o"), b"old").expect("nested");
 
-        assert_eq!(
-            scan(dir, None, uid()),
-            vec![dir.join("a.log"), dir.join("build")]
-        );
+        assert_eq!(scan(dir, None), vec![dir.join("a.log"), dir.join("build")]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_directory_holding_a_socket_is_left_alone_however_old() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -181,26 +176,26 @@ mod tests {
         let _listener = std::os::unix::net::UnixListener::bind(dir.join("ipc/d")).expect("bind");
         std::fs::write(dir.join("ipc/lock"), b"1").expect("lock");
 
-        assert_eq!(scan(dir, None, uid()), Vec::<PathBuf>::new());
+        assert_eq!(
+            scan(dir, Some(SystemTime::now() + Duration::from_secs(60))),
+            Vec::<PathBuf>::new()
+        );
     }
 
     #[test]
     fn an_old_directory_with_a_recent_file_inside_is_not_offered() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path();
-        let two_hours_ago = SystemTime::now() - Duration::from_secs(7200);
-        let one_hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        for name in ["idle", "live"] {
+            std::fs::create_dir(dir.join(name)).expect("dir");
+            std::fs::write(dir.join(name).join("log"), b"x").expect("file");
+        }
+        // Judged from an hour ahead, all of this is old but the one file
+        // written since.
+        let cutoff = SystemTime::now() + Duration::from_secs(3600);
+        age(&dir.join("live/log"), cutoff + Duration::from_secs(1));
 
-        std::fs::create_dir(dir.join("active")).expect("dir");
-        std::fs::write(dir.join("active/state"), b"fresh").expect("recent file");
-        age(&dir.join("active"), two_hours_ago);
-
-        std::fs::create_dir(dir.join("idle")).expect("dir");
-        std::fs::write(dir.join("idle/state"), b"stale").expect("old file");
-        age(&dir.join("idle/state"), two_hours_ago);
-        age(&dir.join("idle"), two_hours_ago);
-
-        assert_eq!(scan(dir, Some(one_hour_ago), uid()), vec![dir.join("idle")]);
+        assert_eq!(scan(dir, Some(cutoff)), vec![dir.join("idle")]);
     }
 
     #[test]
@@ -231,7 +226,7 @@ mod tests {
             untouched_since: None,
         };
         let mut entries = Vec::new();
-        contents.push_as(&mut entries, tmp.path(), uid());
+        contents.push(&mut entries, tmp.path());
         let mut descriptions: Vec<_> = entries.iter().map(|e| e.description.as_str()).collect();
         descriptions.sort_unstable();
         assert_eq!(
@@ -245,11 +240,13 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn items_owned_by_someone_else_are_skipped() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        std::fs::write(tmp.path().join("theirs"), b"x").expect("file");
-
-        assert_eq!(scan(tmp.path(), None, uid() + 1), Vec::<PathBuf>::new());
+    fn an_item_owned_by_someone_else_is_left_alone() {
+        if crate::sys::is_superuser() {
+            return;
+        }
+        let later = SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(removable_size(Path::new("/usr/bin/env"), later), None);
     }
 }

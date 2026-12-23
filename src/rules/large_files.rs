@@ -45,16 +45,14 @@ impl CleanupRule for LargeFilesRule {
                     let name = entry
                         .path()
                         .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    entries.push(ScannedEntry {
-                        path: entry.path().to_path_buf(),
+                        .map_or_default(|n| n.to_string_lossy().to_string());
+                    entries.push(ScannedEntry::new(
+                        entry.path().to_path_buf(),
                         size,
-                        category: Category::LargeFile,
-                        safety: SafetyLevel::Danger,
-                        description: format!("{name} ({})", util::human_size(size)),
-                        item_count: None,
-                    });
+                        Category::LargeFile,
+                        SafetyLevel::Danger,
+                        format!("{name} ({})", util::human_size(size)),
+                    ));
                 }
             }
         }
@@ -91,16 +89,14 @@ impl CleanupRule for LargeFilesRule {
                 if size >= threshold {
                     let name = path
                         .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    entries.push(ScannedEntry {
-                        path: path.to_path_buf(),
+                        .map_or_default(|n| n.to_string_lossy().to_string());
+                    entries.push(ScannedEntry::new(
+                        path.to_path_buf(),
                         size,
-                        category: Category::LargeFile,
-                        safety: SafetyLevel::Danger,
-                        description: format!("{name} ({})", util::human_size(size)),
-                        item_count: None,
-                    });
+                        Category::LargeFile,
+                        SafetyLevel::Danger,
+                        format!("{name} ({})", util::human_size(size)),
+                    ));
                 }
             }
         }

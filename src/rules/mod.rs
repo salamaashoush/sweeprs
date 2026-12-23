@@ -1,30 +1,26 @@
 pub mod agent_leftovers;
 pub mod agent_sessions;
 pub mod ai_tools;
-pub mod android;
-pub mod app_cache;
 pub mod brew;
-pub mod browser;
 pub mod build;
-pub mod cache;
-pub mod cloud_cache;
+pub mod chromium;
 pub mod conda;
 pub mod containers;
 pub mod contents;
 pub mod core_dumps;
-pub mod dev_caches;
 pub mod docker;
 pub mod downloads;
 #[cfg(target_os = "macos")]
 pub mod ds_store;
 pub mod duplicates;
-pub mod electron_data;
 pub mod empty_dirs;
 pub mod generic_caches;
 pub mod git_data;
 pub mod gitignored;
+#[cfg(unix)]
 pub mod held_space;
 pub mod ide;
+pub mod known_dirs;
 pub mod large_files;
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -40,11 +36,16 @@ pub mod project_caches;
 pub mod pycache;
 pub mod simulator;
 pub mod stale_project;
+#[cfg(target_os = "macos")]
 pub mod system;
+pub mod tagged_caches;
+pub mod temp;
 pub mod test_artifacts;
 pub mod toolchain;
 pub mod trash;
 pub mod virtualization;
+#[cfg(windows)]
+pub mod windows;
 
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -100,12 +101,11 @@ pub trait CleanupRule: Send + Sync {
 
 static RULES: LazyLock<Vec<Box<dyn CleanupRule>>> = LazyLock::new(|| {
     let mut rules: Vec<Box<dyn CleanupRule>> = Vec::new();
-    rules.extend(cache::rules());
+    rules.extend(known_dirs::rules());
     rules.extend(brew::rules());
     rules.extend(build::rules());
     rules.extend(git_data::rules());
     rules.extend(gitignored::rules());
-    rules.extend(browser::rules());
     rules.extend(ide::rules());
     rules.extend(toolchain::rules());
     rules.extend(docker::rules());
@@ -120,26 +120,28 @@ static RULES: LazyLock<Vec<Box<dyn CleanupRule>>> = LazyLock::new(|| {
     rules.extend(macos_extra::rules());
     #[cfg(target_os = "linux")]
     rules.extend(linux::rules());
-    rules.extend(app_cache::rules());
+    #[cfg(target_os = "macos")]
     rules.extend(system::rules());
+    rules.extend(temp::rules());
     rules.extend(mobile::rules());
     rules.extend(conda::rules());
-    rules.extend(android::rules());
     rules.extend(pycache::rules());
     rules.extend(containers::rules());
-    rules.extend(cloud_cache::rules());
     rules.extend(llm::rules());
-    rules.extend(dev_caches::rules());
     rules.extend(test_artifacts::rules());
     rules.extend(project_caches::rules());
     rules.extend(core_dumps::rules());
-    rules.extend(electron_data::rules());
+    rules.extend(chromium::rules());
+    rules.extend(tagged_caches::rules());
     rules.extend(virtualization::rules());
     rules.extend(simulator::rules());
     rules.extend(ai_tools::rules());
     rules.extend(agent_sessions::rules());
     rules.push(Box::new(agent_leftovers::AgentLeftoversRule));
+    #[cfg(unix)]
     rules.push(Box::new(held_space::HeldSpaceRule));
+    #[cfg(windows)]
+    rules.extend(windows::rules());
     rules.extend(generic_caches::rules());
     rules.extend(orphan_detection::rules());
     #[cfg(target_os = "macos")]
@@ -149,36 +151,38 @@ static RULES: LazyLock<Vec<Box<dyn CleanupRule>>> = LazyLock::new(|| {
     rules
 });
 
-/// Categories whose rules use the `PROJECT_INDEX` cache.
+/// Categories whose rules read the project index.
 const PROJECT_INDEX_CATEGORIES: &[Category] = &[
     Category::Toolchain,
     Category::BuildArtifact,
     Category::InstalledDeps,
     Category::StaleProject,
     Category::AgentSession,
+    Category::SystemJunk,
 ];
 
-/// Categories whose rules use the `CLI_CACHE`.
+/// Categories whose rules read a command's output.
 const CLI_CACHE_CATEGORIES: &[Category] = &[
     Category::Docker,
     Category::Toolchain,
     Category::PackageCache,
     Category::Simulator,
+    Category::LlmModels,
 ];
 
 /// Run `scan` while the shared caches warm up beside it.
 ///
+/// Everything the last scan remembered about the machine is dropped first.
 /// Rules that need neither cache start at once instead of waiting for the
-/// slowest prefetched command; a rule that needs one blocks on its `LazyLock`
-/// until it is ready. The project index is built on a pool of its own: its
-/// parallel walk would otherwise queue behind global workers that are blocked
-/// waiting for the index, which deadlocks once every worker is waiting.
+/// slowest prefetched command; a rule that needs one blocks until it is ready.
 fn with_warm_caches<T: Send>(
-    need_cli: bool,
-    need_project: bool,
+    (need_cli, need_project): (bool, bool),
+    config: &Config,
     scan: impl FnOnce() -> T + Send,
 ) -> T {
     crate::scanner::walker::reset_size_cache();
+    crate::scanner::cli_cache::reset();
+    crate::scanner::project_index::reset(&config.scan.project_roots);
 
     std::thread::scope(|s| {
         if need_cli {
@@ -188,15 +192,7 @@ fn with_warm_caches<T: Send>(
         }
         if need_project {
             s.spawn(|| {
-                timed_phase("project index", || {
-                    let build = || {
-                        let _ = &*crate::scanner::project_index::PROJECT_INDEX;
-                    };
-                    match rayon::ThreadPoolBuilder::new().build() {
-                        Ok(pool) => pool.install(build),
-                        Err(_) => build(),
-                    }
-                });
+                timed_phase("project index", crate::scanner::project_index::current);
             });
         }
         let result = scan();
@@ -212,6 +208,11 @@ fn caches_needed_for(categories: &[Category]) -> (bool, bool) {
             .iter()
             .any(|c| PROJECT_INDEX_CATEGORIES.contains(c)),
     )
+}
+
+/// Run one rule. A rule that panics loses its own results, not the scan's.
+fn scan_rule(rule: &dyn CleanupRule, config: &Config) -> Vec<ScannedEntry> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rule.scan(config))).unwrap_or_default()
 }
 
 /// Collapse entries that overlap on disk so the reported total is the space a
@@ -283,6 +284,15 @@ pub fn deduplicate_entries(mut entries: Vec<ScannedEntry>) -> Vec<ScannedEntry> 
 
         if let Some(&parent) = ancestors.last() {
             if kept[parent].safety <= entry.safety {
+                // Deleting the outer entry deletes this one too, so it cannot
+                // stay safer than what it holds. Large files and duplicates
+                // are Danger for want of knowing better, which the rule that
+                // offers the directory around them does.
+                if entry.safety == SafetyLevel::Danger
+                    && !matches!(entry.category, Category::LargeFile | Category::Duplicate)
+                {
+                    kept[parent].safety = SafetyLevel::Danger;
+                }
                 continue;
             }
             kept[parent].size = kept[parent].size.saturating_sub(entry.size);
@@ -296,8 +306,8 @@ pub fn deduplicate_entries(mut entries: Vec<ScannedEntry>) -> Vec<ScannedEntry> 
 }
 
 /// Deduplicate a rule sweep and total up what is left.
-fn finalize(entries: Vec<ScannedEntry>) -> ScanResult {
-    let entries = deduplicate_entries(drop_protected(entries));
+fn finalize(entries: Vec<ScannedEntry>, config: &Config) -> ScanResult {
+    let entries = deduplicate_entries(drop_protected(entries, config));
     let total_size = entries.iter().map(|e| e.size).sum();
     ScanResult {
         entries,
@@ -308,9 +318,17 @@ fn finalize(entries: Vec<ScannedEntry>) -> ScanResult {
 }
 
 /// Drop entries the cleaner would refuse, so a scan never offers what a clean
-/// cannot do.
-fn drop_protected(mut entries: Vec<ScannedEntry>) -> Vec<ScannedEntry> {
+/// cannot do, and everything the user excluded, for every caller alike.
+///
+/// A pattern that does not parse excludes nothing; `Config::load` rejects one
+/// before a scan gets here.
+fn drop_protected(mut entries: Vec<ScannedEntry>, config: &Config) -> Vec<ScannedEntry> {
+    let excludes =
+        crate::filter::PathExcludes::new(&config.general.global_excludes).unwrap_or_default();
     entries.retain(|entry| {
+        if excludes.covers(&entry.path) {
+            return false;
+        }
         if crate::virtual_entry::is_virtual(&entry.path) {
             return true;
         }
@@ -350,9 +368,9 @@ pub fn timed_phase<T>(label: &str, phase: impl FnOnce() -> T) -> T {
 }
 
 fn run_rules(
-    rules: &[&(impl std::ops::Deref<Target = dyn CleanupRule> + Sync)],
+    rules: &[&dyn CleanupRule],
     config: &Config,
-    progress: Option<&ScanProgress>,
+    progress: &ScanProgress,
 ) -> Vec<ScannedEntry> {
     use rayon::prelude::*;
 
@@ -363,24 +381,24 @@ fn run_rules(
     let entries: Vec<ScannedEntry> = rules
         .par_iter()
         .flat_map(|rule| {
-            if let Some(p) = progress
-                && let Ok(mut name) = p.current_rule.lock()
-            {
+            if let Ok(mut name) = progress.current_rule.lock() {
                 *name = rule.name().to_string();
             }
 
             let started = std::time::Instant::now();
-            let found = rule.scan(config);
+            let found = scan_rule(*rule, config);
             if profile && let Ok(mut timings) = timings.lock() {
                 timings.push((started.elapsed(), rule.name(), found.len()));
             }
 
-            if let Some(p) = progress {
-                let rule_bytes: u64 = found.iter().map(|e| e.size).sum();
-                p.bytes_found.fetch_add(rule_bytes, Ordering::Relaxed);
-                p.items_found.fetch_add(found.len(), Ordering::Relaxed);
-                p.rules_done.fetch_add(1, Ordering::Relaxed);
-            }
+            let rule_bytes: u64 = found.iter().map(|e| e.size).sum();
+            progress
+                .bytes_found
+                .fetch_add(rule_bytes, Ordering::Relaxed);
+            progress
+                .items_found
+                .fetch_add(found.len(), Ordering::Relaxed);
+            progress.rules_done.fetch_add(1, Ordering::Release);
             found
         })
         .collect();
@@ -396,154 +414,63 @@ fn run_rules(
     entries
 }
 
-pub struct RuleEngine;
-
-#[allow(clippy::unused_self)]
-impl RuleEngine {
-    pub fn new(_config: &Config) -> Self {
-        Self
-    }
-
-    pub fn scan_all(&self, config: &Config, progress: Option<&ScanProgress>) -> ScanResult {
-        let filtered_rules: Vec<_> = RULES
-            .iter()
-            .filter(|rule| config.is_category_enabled(rule.category()))
-            .collect();
-        Self::scan_rules(&filtered_rules, (true, true), config, progress)
-    }
-
-    fn scan_rules(
-        rules: &[&(impl std::ops::Deref<Target = dyn CleanupRule> + Sync)],
-        (need_cli, need_project): (bool, bool),
-        config: &Config,
-        progress: Option<&ScanProgress>,
-    ) -> ScanResult {
-        if let Some(p) = progress {
-            p.phase.store(1, Ordering::Relaxed);
-            p.rules_total.store(rules.len(), Ordering::Relaxed);
-        }
-        with_warm_caches(need_cli, need_project, || {
-            finalize(run_rules(rules, config, progress))
+/// The rules of `categories`, or of every enabled category.
+fn rules_for(categories: Option<&[Category]>, config: &Config) -> Vec<&'static dyn CleanupRule> {
+    RULES
+        .iter()
+        .map(Box::as_ref)
+        .filter(|rule| match categories {
+            Some(named) => named.contains(&rule.category()),
+            None => config.is_category_enabled(rule.category()),
         })
-    }
-
-    pub fn scan_all_streaming(&self, config: &Config, tx: &mpsc::Sender<ScanUpdate>) {
-        use rayon::prelude::*;
-
-        let filtered_rules: Vec<_> = RULES
-            .iter()
-            .filter(|rule| config.is_category_enabled(rule.category()))
-            .collect();
-
-        let _ = tx.send(ScanUpdate::Started {
-            rules_total: filtered_rules.len(),
-        });
-
-        with_warm_caches(true, true, || {
-            filtered_rules
-                .par_iter()
-                .for_each_with(tx.clone(), |tx, rule| {
-                    let entries = drop_protected(rule.scan(config));
-                    let _ = tx.send(ScanUpdate::RuleComplete {
-                        rule_name: rule.name(),
-                        entries,
-                    });
-                });
-        });
-    }
-
-    pub fn scan_categories(
-        &self,
-        categories: &[Category],
-        config: &Config,
-        progress: Option<&ScanProgress>,
-    ) -> ScanResult {
-        let filtered_rules: Vec<_> = RULES
-            .iter()
-            .filter(|rule| categories.contains(&rule.category()))
-            .collect();
-        Self::scan_rules(
-            &filtered_rules,
-            caches_needed_for(categories),
-            config,
-            progress,
-        )
-    }
-
-    pub fn scan_category(
-        &self,
-        category: Category,
-        config: &Config,
-        progress: Option<&ScanProgress>,
-    ) -> ScanResult {
-        let filtered_rules: Vec<_> = RULES
-            .iter()
-            .filter(|rule| rule.category() == category)
-            .collect();
-        Self::scan_rules(
-            &filtered_rules,
-            caches_needed_for(&[category]),
-            config,
-            progress,
-        )
-    }
+        .collect()
 }
 
-macro_rules! cache_rule {
-    ($name:ident, $display:expr, $category:expr, $safety:expr, $($path:expr),+ $(,)?) => {
-        pub struct $name;
-
-        impl $crate::rules::CleanupRule for $name {
-            fn name(&self) -> &'static str {
-                $display
-            }
-
-            fn category(&self) -> $crate::scanner::entry::Category {
-                $category
-            }
-
-            fn scan(&self, _config: &$crate::config::Config) -> Vec<$crate::scanner::entry::ScannedEntry> {
-                let home = dirs::home_dir().unwrap_or_default();
-                let mut entries = Vec::new();
-
-                $(
-                    let path = home.join($path);
-                    if path.exists() {
-                        let size = $crate::scanner::walker::dir_size(&path);
-                        if size > 0 {
-                            entries.push($crate::scanner::entry::ScannedEntry {
-                                path,
-                                size,
-                                category: $category,
-                                safety: $safety,
-                                description: format!("{}", $display),
-                                item_count: None,
-                            });
-                        }
-                    }
-                )+
-
-                entries
-            }
-        }
-    };
+pub fn scan(
+    categories: Option<&[Category]>,
+    config: &Config,
+    progress: &ScanProgress,
+) -> ScanResult {
+    let rules = rules_for(categories, config);
+    progress.rules_total.store(rules.len(), Ordering::Release);
+    progress.phase.store(1, Ordering::Release);
+    let needed = categories.map_or((true, true), caches_needed_for);
+    with_warm_caches(needed, config, || {
+        finalize(run_rules(&rules, config, progress), config)
+    })
 }
 
-pub(crate) use cache_rule;
+/// Scan everything enabled, reporting each rule's findings as it finishes.
+/// Overlaps are for the receiver to resolve once all have.
+pub fn scan_streaming(config: &Config, tx: &mpsc::Sender<ScanUpdate>) {
+    use rayon::prelude::*;
+
+    let rules = rules_for(None, config);
+    let _ = tx.send(ScanUpdate::Started {
+        rules_total: rules.len(),
+    });
+    with_warm_caches((true, true), config, || {
+        rules.par_iter().for_each_with(tx.clone(), |tx, rule| {
+            let _ = tx.send(ScanUpdate::RuleComplete {
+                rule_name: rule.name(),
+                entries: drop_protected(scan_rule(*rule, config), config),
+            });
+        });
+    });
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn entry(path: &str, size: u64, safety: SafetyLevel) -> ScannedEntry {
-        ScannedEntry {
-            path: PathBuf::from(path),
+        ScannedEntry::new(
+            PathBuf::from(path),
             size,
-            category: Category::PackageCache,
+            Category::PackageCache,
             safety,
-            description: path.to_owned(),
-            item_count: None,
-        }
+            path.to_owned(),
+        )
     }
 
     fn paths(entries: &[ScannedEntry]) -> Vec<String> {
@@ -583,6 +510,42 @@ mod tests {
         ]);
         assert_eq!(paths(&kept), ["/home/me/.mise", "/home/me/.mise/downloads"]);
         assert_eq!(kept.iter().map(|e| e.size).sum::<u64>(), 1000);
+    }
+
+    #[test]
+    fn a_safe_directory_holding_something_irreplaceable_is_not_safe() {
+        let mut session = entry("/cache/tool/sessions", 40, SafetyLevel::Danger);
+        session.category = Category::AgentSession;
+        let mut video = entry("/cache/other/big.mov", 40, SafetyLevel::Danger);
+        video.category = Category::LargeFile;
+        let kept = deduplicate_entries(vec![
+            entry("/cache/tool", 100, SafetyLevel::Safe),
+            session,
+            entry("/cache/other", 100, SafetyLevel::Safe),
+            video,
+        ]);
+        assert_eq!(paths(&kept), ["/cache/other", "/cache/tool"]);
+        assert_eq!(kept[0].safety, SafetyLevel::Safe);
+        assert_eq!(kept[1].safety, SafetyLevel::Danger);
+    }
+
+    struct PanickingRule;
+
+    impl CleanupRule for PanickingRule {
+        fn name(&self) -> &'static str {
+            "panics"
+        }
+        fn category(&self) -> Category {
+            Category::AppCache
+        }
+        fn scan(&self, _config: &Config) -> Vec<ScannedEntry> {
+            panic!("a rule met something it did not expect")
+        }
+    }
+
+    #[test]
+    fn a_panicking_rule_does_not_take_the_scan_with_it() {
+        assert!(scan_rule(&PanickingRule, &Config::default()).is_empty());
     }
 
     #[test]

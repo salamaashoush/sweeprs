@@ -43,23 +43,21 @@ impl Explorer {
     }
 
     fn list(&mut self) {
-        self.children = std::fs::read_dir(&self.dir)
-            .map(|read_dir| {
-                read_dir
-                    .flatten()
-                    .map(|entry| {
-                        let path = entry.path();
-                        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-                        Child {
-                            name: entry.file_name().to_string_lossy().into_owned(),
-                            path,
-                            is_dir,
-                            size: None,
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        self.children = std::fs::read_dir(&self.dir).map_or_default(|read_dir| {
+            read_dir
+                .flatten()
+                .map(|entry| {
+                    let path = entry.path();
+                    let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+                    Child {
+                        name: entry.file_name().to_string_lossy().into_owned(),
+                        path,
+                        is_dir,
+                        size: None,
+                    }
+                })
+                .collect()
+        });
         self.children.sort_by(|a, b| a.name.cmp(&b.name));
         self.cursor = 0;
         self.scroll_offset = 0;

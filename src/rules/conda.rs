@@ -1,7 +1,6 @@
 use crate::config::Config;
 use crate::rules::CleanupRule;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
-use crate::scanner::walker;
 
 /// Scan conda/mamba environments and package caches.
 ///
@@ -34,17 +33,12 @@ impl CleanupRule for CondaEnvsRule {
             // Scan pkgs/ (package cache - always safe to clear)
             let pkgs_dir = conda_root.join("pkgs");
             if pkgs_dir.exists() {
-                let size = walker::dir_size(&pkgs_dir);
-                if size > 0 {
-                    entries.push(ScannedEntry {
-                        path: pkgs_dir,
-                        size,
-                        category: Category::PackageCache,
-                        safety: SafetyLevel::Safe,
-                        description: format!("{conda_dir_name} package cache"),
-                        item_count: None,
-                    });
-                }
+                entries.extend(ScannedEntry::measured(
+                    pkgs_dir,
+                    Category::PackageCache,
+                    SafetyLevel::Safe,
+                    format!("{conda_dir_name} package cache"),
+                ));
             }
 
             // Scan individual environments
@@ -70,17 +64,12 @@ impl CleanupRule for CondaEnvsRule {
 
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy().to_string();
-                let size = walker::dir_size(&path);
-                if size > 0 {
-                    entries.push(ScannedEntry {
-                        path,
-                        size,
-                        category: Category::Toolchain,
-                        safety: SafetyLevel::Caution,
-                        description: format!("Conda env: {name_str}"),
-                        item_count: None,
-                    });
-                }
+                entries.extend(ScannedEntry::measured(
+                    path,
+                    Category::Toolchain,
+                    SafetyLevel::Caution,
+                    format!("Conda env: {name_str}"),
+                ));
             }
         }
 

@@ -24,17 +24,33 @@ impl CleanupRule for TrashRule {
             home.join(".local/share/Trash")
         };
         let mut entries = Vec::new();
-        Contents {
+        let trash = Contents {
             category: Category::Trash,
             safety: SafetyLevel::Danger,
             description: "Trash",
             untouched_since: None,
+        };
+        trash.push(&mut entries, &trash_path);
+        // Files deleted on an external disk stay on that disk.
+        #[cfg(target_os = "macos")]
+        for volume in std::fs::read_dir("/Volumes")
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if volume.file_type().is_ok_and(|t| t.is_dir()) {
+                let uid = nix::unistd::getuid().to_string();
+                trash.push(&mut entries, &volume.path().join(".Trashes").join(uid));
+            }
         }
-        .push(&mut entries, &trash_path);
         entries
     }
 }
 
 pub fn rules() -> Vec<Box<dyn CleanupRule>> {
+    // The Recycle Bin is the shell's to empty; see `windows.rs`.
+    if cfg!(windows) {
+        return Vec::new();
+    }
     vec![Box::new(TrashRule)]
 }

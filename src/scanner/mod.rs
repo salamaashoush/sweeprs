@@ -4,9 +4,6 @@ pub mod project_index;
 pub mod tree;
 pub mod walker;
 
-#[cfg(target_os = "macos")]
-pub mod bulk_stat;
-
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -19,7 +16,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use crate::config::Config;
 use crate::platform;
 pub use crate::rules::ScanUpdate;
-use crate::rules::{RuleEngine, ScanProgress};
+use crate::rules::{self, ScanProgress};
 use crate::util;
 
 use entry::{Category, ScanResult};
@@ -32,7 +29,7 @@ fn spawn_progress_ticker(
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         loop {
-            let phase = progress.phase.load(Ordering::Relaxed);
+            let phase = progress.phase.load(Ordering::Acquire);
             let done = progress.rules_done.load(Ordering::Relaxed);
             let total = progress.rules_total.load(Ordering::Relaxed);
             let bytes = progress.bytes_found.load(Ordering::Relaxed);
@@ -44,11 +41,7 @@ fn spawn_progress_ticker(
                 }
                 _ => {
                     if total > 0 {
-                        let current = progress
-                            .current_rule
-                            .lock()
-                            .map(|n| n.clone())
-                            .unwrap_or_default();
+                        let current = progress.current_rule.lock().map_or_default(|n| n.clone());
                         spinner.set_message(format!(
                             "Scanning {done}/{total} rules · {items} found · {} · {current}",
                             util::human_size(bytes),
@@ -57,7 +50,7 @@ fn spawn_progress_ticker(
                 }
             }
 
-            if phase >= 1 && done > 0 && done >= total && total > 0 {
+            if phase >= 1 && done >= total {
                 break;
             }
             thread::sleep(std::time::Duration::from_millis(80));
@@ -115,97 +108,40 @@ fn with_disk_info<T: Send>(
     })
 }
 
-pub fn scan_all(config: &Config) -> Result<ScanResult> {
-    configure_thread_pool(config);
-    let engine = RuleEngine::new(config);
-    let start = Instant::now();
-    let (mut result, disk_info) = with_disk_info(true, || engine.scan_all(config, None));
-    result.scan_duration_secs = Some(start.elapsed().as_secs_f64());
-    result.disk_info = Some(disk_info?);
-    Ok(result)
-}
-
-pub fn scan_category(config: &Config, category: Category) -> Result<ScanResult> {
-    configure_thread_pool(config);
-    let engine = RuleEngine::new(config);
-    let start = Instant::now();
-    let (mut result, disk_info) =
-        with_disk_info(false, || engine.scan_category(category, config, None));
-    result.scan_duration_secs = Some(start.elapsed().as_secs_f64());
-    result.disk_info = Some(disk_info?);
-    Ok(result)
-}
-
-pub fn scan_all_with_progress(config: &Config) -> Result<ScanResult> {
+/// Scan `categories`, or everything enabled when there are none named.
+///
+/// The disk summary comes with its slow parts (iCloud, installed apps) only for
+/// a full scan. A machine whose disk cannot be read is still scanned.
+pub fn scan(config: &Config, categories: Option<&[Category]>, show_progress: bool) -> ScanResult {
     configure_thread_pool(config);
     let progress = Arc::new(ScanProgress::new());
-    let spinner = new_scan_spinner();
-    let tick_handle = spawn_progress_ticker(Arc::clone(&progress), spinner.clone());
+    let display = show_progress.then(|| {
+        let spinner = new_scan_spinner();
+        let ticker = spawn_progress_ticker(Arc::clone(&progress), spinner.clone());
+        (spinner, ticker)
+    });
 
-    let engine = RuleEngine::new(config);
     let start = Instant::now();
-    let (mut result, disk_info) = with_disk_info(true, || engine.scan_all(config, Some(&progress)));
+    let (mut result, disk_info) = with_disk_info(categories.is_none(), || {
+        rules::scan(categories, config, &progress)
+    });
     result.scan_duration_secs = Some(start.elapsed().as_secs_f64());
+    result.disk_info = disk_info.ok();
 
-    let _ = tick_handle.join();
-    spinner.finish_and_clear();
-
-    result.disk_info = Some(disk_info?);
-    Ok(result)
+    if let Some((spinner, ticker)) = display {
+        let _ = ticker.join();
+        spinner.finish_and_clear();
+    }
+    result
 }
 
 pub fn scan_all_streaming(config: &Config, tx: &mpsc::Sender<ScanUpdate>) {
     configure_thread_pool(config);
-    let engine = RuleEngine::new(config);
     let start = Instant::now();
-    let ((), disk_info) = with_disk_info(true, || engine.scan_all_streaming(config, tx));
+    let ((), disk_info) = with_disk_info(true, || rules::scan_streaming(config, tx));
     let disk_info = disk_info.ok();
     let _ = tx.send(ScanUpdate::Finished {
         duration_secs: start.elapsed().as_secs_f64(),
         disk_info,
     });
-}
-
-/// Scan multiple categories with a progress spinner.
-pub fn scan_categories_with_progress(
-    config: &Config,
-    categories: &[Category],
-) -> Result<ScanResult> {
-    configure_thread_pool(config);
-    let progress = Arc::new(ScanProgress::new());
-    let spinner = new_scan_spinner();
-    let tick_handle = spawn_progress_ticker(Arc::clone(&progress), spinner.clone());
-
-    let engine = RuleEngine::new(config);
-    let start = Instant::now();
-    let (mut result, disk_info) = with_disk_info(false, || {
-        engine.scan_categories(categories, config, Some(&progress))
-    });
-    result.scan_duration_secs = Some(start.elapsed().as_secs_f64());
-
-    let _ = tick_handle.join();
-    spinner.finish_and_clear();
-
-    result.disk_info = Some(disk_info?);
-    Ok(result)
-}
-
-pub fn scan_category_with_progress(config: &Config, category: Category) -> Result<ScanResult> {
-    configure_thread_pool(config);
-    let progress = Arc::new(ScanProgress::new());
-    let spinner = new_scan_spinner();
-    let tick_handle = spawn_progress_ticker(Arc::clone(&progress), spinner.clone());
-
-    let engine = RuleEngine::new(config);
-    let start = Instant::now();
-    let (mut result, disk_info) = with_disk_info(false, || {
-        engine.scan_category(category, config, Some(&progress))
-    });
-    result.scan_duration_secs = Some(start.elapsed().as_secs_f64());
-
-    let _ = tick_handle.join();
-    spinner.finish_and_clear();
-
-    result.disk_info = Some(disk_info?);
-    Ok(result)
 }

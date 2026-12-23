@@ -1,6 +1,7 @@
 pub mod daemon;
 pub mod notify;
 
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -72,10 +73,7 @@ pub fn stop() -> Result<()> {
     let pid = std::fs::read_to_string(&pid_path)?.trim().to_owned();
 
     if is_process_running(&pid) {
-        Command::new("kill")
-            .arg(&pid)
-            .status()
-            .map_err(|e| anyhow!("Failed to kill process {pid}: {e}"))?;
+        quit(&pid)?;
         println!("Monitor stopped (PID: {pid})");
     } else {
         println!("Monitor was not running (stale PID file).");
@@ -142,6 +140,16 @@ pub fn status() -> Result<()> {
         }
     }
 
+    #[cfg(windows)]
+    println!(
+        "Scheduled task: {}",
+        if schtasks(&["/Query", "/TN", TASK_NAME]).is_ok() {
+            "installed"
+        } else {
+            "not installed (run `sweeprs monitor --install` to start on login)"
+        }
+    );
+
     if !pid_path.exists() {
         println!("Monitor: not running");
         return Ok(());
@@ -160,6 +168,43 @@ pub fn status() -> Result<()> {
 }
 
 // --- Install ---
+
+/// The scheduled task that starts the monitor at logon.
+#[cfg(windows)]
+const TASK_NAME: &str = "sweeprs monitor";
+
+#[cfg(windows)]
+fn schtasks(args: &[&str]) -> Result<()> {
+    let output = Command::new("schtasks").args(args).output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "schtasks: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+#[cfg(windows)]
+pub fn install() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let action = format!("\"{}\" monitor --foreground", exe.display());
+    schtasks(&[
+        "/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED", "/TN", TASK_NAME, "/TR", &action,
+    ])?;
+    schtasks(&["/Run", "/TN", TASK_NAME])?;
+    println!("Scheduled task installed and started.");
+    println!("The monitor will now start automatically on login.");
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn uninstall() -> Result<()> {
+    schtasks(&["/Delete", "/F", "/TN", TASK_NAME])?;
+    println!("Scheduled task removed. Monitor will no longer start on login.");
+    stop()
+}
 
 #[cfg(target_os = "macos")]
 pub fn install() -> Result<()> {
@@ -305,7 +350,7 @@ pub fn uninstall() -> Result<()> {
     if pid_path.exists() {
         let pid = std::fs::read_to_string(&pid_path)?.trim().to_owned();
         if is_process_running(&pid) {
-            let _ = Command::new("kill").arg(&pid).status();
+            let _ = quit(&pid);
             println!("Stopped running monitor (PID: {pid}).");
         }
         let _ = std::fs::remove_file(&pid_path);
@@ -341,7 +386,7 @@ pub fn uninstall() -> Result<()> {
     if pid_path.exists() {
         let pid = std::fs::read_to_string(&pid_path)?.trim().to_owned();
         if is_process_running(&pid) {
-            let _ = Command::new("kill").arg(&pid).status();
+            let _ = quit(&pid);
             println!("Stopped running monitor (PID: {pid}).");
         }
         let _ = std::fs::remove_file(&pid_path);
@@ -383,25 +428,16 @@ pub fn run_foreground(auto_clean: bool) -> Result<()> {
     Ok(())
 }
 
-/// Check if a process is running AND is actually a sweeprs instance.
+/// Whether `pid` runs and is this program: an old PID file may name a process
+/// that has nothing to do with it by now.
 fn is_process_running(pid: &str) -> bool {
-    let alive = Command::new("kill")
-        .args(["-0", pid])
-        .status()
-        .is_ok_and(|s| s.success());
+    pid.parse()
+        .ok()
+        .and_then(crate::process::name_of)
+        .is_some_and(|name| name.contains("sweeprs"))
+}
 
-    if !alive {
-        return false;
-    }
-
-    let output = Command::new("ps").args(["-p", pid, "-o", "comm="]).output();
-
-    match output {
-        Ok(out) => {
-            let comm = String::from_utf8_lossy(&out.stdout);
-            let comm = comm.trim();
-            comm.ends_with("sweeprs") || comm.contains("sweeprs")
-        }
-        Err(_) => false,
-    }
+fn quit(pid: &str) -> Result<()> {
+    let pid = pid.parse().map_err(|_| anyhow!("bad PID file: {pid}"))?;
+    crate::sys::request_quit(pid).map_err(|e| anyhow!("Failed to stop process {pid}: {e}"))
 }

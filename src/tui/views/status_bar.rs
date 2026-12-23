@@ -31,8 +31,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
             let from = app
                 .cached_at
                 .and_then(|at| std::time::SystemTime::now().duration_since(at).ok())
-                .map(|age| format!(" from {} ago", util::human_duration(age)))
-                .unwrap_or_default();
+                .map_or_default(|age| format!(" from {} ago", util::human_duration(age)));
             spans.push(Span::styled(
                 format!(", showing previous results{from}"),
                 Style::default().fg(theme::DIM),

@@ -123,23 +123,24 @@ impl CleanupRule for DuplicatesRule {
                         for dup in dups.iter().skip(1) {
                             let name = dup
                                 .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_default();
+                                .map_or_default(|n| n.to_string_lossy().to_string());
                             // Report the blocks this copy occupies, not the
                             // logical length shared with the original.
                             let freed = crate::scanner::walker::file_size(dup);
-                            group_entries.push(ScannedEntry {
-                                path: (*dup).clone(),
-                                size: freed,
-                                category: Category::Duplicate,
-                                safety: SafetyLevel::Danger,
-                                description: format!(
-                                    "Duplicate: {name} ({}, {n} copies)",
-                                    util::human_size(freed),
-                                    n = dups.len()
-                                ),
-                                item_count: Some(dups.len()),
-                            });
+                            group_entries.push(
+                                ScannedEntry::new(
+                                    (*dup).clone(),
+                                    freed,
+                                    Category::Duplicate,
+                                    SafetyLevel::Danger,
+                                    format!(
+                                        "Duplicate: {name} ({}, {n} copies)",
+                                        util::human_size(freed),
+                                        n = dups.len()
+                                    ),
+                                )
+                                .with_count(dups.len()),
+                            );
                         }
                     }
                 }

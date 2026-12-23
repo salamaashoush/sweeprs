@@ -1,9 +1,11 @@
 use crate::config::Config;
 use crate::platform;
-use crate::rules::{CleanupRule, cache_rule};
+use crate::rules::CleanupRule;
 use crate::scanner::cli_cache;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
 use crate::scanner::walker;
+
+pub const SNAPSHOT_PREFIX: &str = "tm-snapshots:";
 
 pub struct TimeMachineSnapshotsRule;
 
@@ -31,37 +33,64 @@ impl CleanupRule for TimeMachineSnapshotsRule {
                 } else {
                     "tmutil failed (check Time Machine configuration)"
                 };
-            return vec![ScannedEntry {
-                path: std::path::PathBuf::from("/Time Machine Snapshots"),
-                size: 0,
-                category: Category::MacosSpecific,
-                safety: SafetyLevel::Error,
-                description: msg.to_owned(),
-                item_count: None,
-            }];
+            return vec![ScannedEntry::new(
+                std::path::PathBuf::from("tm-snapshots:warning"),
+                0,
+                Category::MacosSpecific,
+                SafetyLevel::Error,
+                msg.to_owned(),
+            )];
         }
 
-        let snapshot_count = result
-            .stdout
-            .lines()
-            .filter(|l| l.contains("com.apple."))
-            .count();
-
-        if snapshot_count == 0 {
+        let dates = snapshot_dates(&result.stdout);
+        if dates.is_empty() {
             return Vec::new();
         }
 
-        let size = platform::parse_snapshot_bytes();
-
-        vec![ScannedEntry {
-            path: std::path::PathBuf::from("/Time Machine Snapshots"),
-            size,
-            category: Category::MacosSpecific,
-            safety: SafetyLevel::Caution,
-            description: format!("{snapshot_count} local Time Machine snapshot(s)"),
-            item_count: Some(snapshot_count),
-        }]
+        vec![
+            ScannedEntry::new(
+                std::path::PathBuf::from(format!("{SNAPSHOT_PREFIX}{}", dates.join(","))),
+                platform::parse_snapshot_bytes(),
+                Category::MacosSpecific,
+                SafetyLevel::Caution,
+                format!("{} local Time Machine snapshot(s)", dates.len()),
+            )
+            .with_count(dates.len()),
+        ]
     }
+}
+
+/// The dates of the Time Machine snapshots `tmutil listlocalsnapshots` names,
+/// as in `com.apple.TimeMachine.2026-12-23-101500.local`. Other snapshots
+/// belong to a system update in progress or to a backup program.
+fn snapshot_dates(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("com.apple.TimeMachine.")?;
+            let date = rest.split('.').next()?;
+            (date.len() == 17 && date.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+                .then(|| date.to_owned())
+        })
+        .collect()
+}
+
+/// Delete the snapshots a `tm-snapshots:` entry names.
+pub fn clean_snapshots(path_str: &str) -> std::io::Result<()> {
+    let dates = path_str.strip_prefix(SNAPSHOT_PREFIX).unwrap_or(path_str);
+    let mut failure = None;
+    for date in dates.split(',') {
+        let outcome = crate::util::run_with_timeout(
+            &["tmutil", "deletelocalsnapshots", date],
+            std::time::Duration::from_secs(120),
+        );
+        if outcome.success().is_none() {
+            failure = Some(std::io::Error::other(format!(
+                "tmutil could not delete snapshot {date}; try `sudo tmutil deletelocalsnapshots {date}`"
+            )));
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 pub struct XcodeArchivesRule;
@@ -88,56 +117,34 @@ impl CleanupRule for XcodeArchivesRule {
             return Vec::new();
         }
 
-        vec![ScannedEntry {
-            path: archives_dir,
-            size,
-            category: Category::MacosSpecific,
-            safety: SafetyLevel::Caution,
-            description: "Xcode Archives".to_owned(),
-            item_count: Some(count),
-        }]
+        vec![
+            ScannedEntry::new(
+                archives_dir,
+                size,
+                Category::MacosSpecific,
+                // The only symbols a released build's crash logs can be read with.
+                SafetyLevel::Danger,
+                "Xcode Archives",
+            )
+            .with_count(count),
+        ]
     }
 }
-
-cache_rule!(
-    AppleMusicCacheRule,
-    "Apple Music cache",
-    Category::MacosSpecific,
-    SafetyLevel::Safe,
-    "Library/Caches/com.apple.Music"
-);
-
-cache_rule!(
-    PhotosFaceCacheRule,
-    "Photos face cache",
-    Category::MacosSpecific,
-    SafetyLevel::Safe,
-    "Library/Containers/com.apple.Photos/Data/Library/Caches"
-);
-
-cache_rule!(
-    PodcastCacheRule,
-    "Podcasts cache",
-    Category::MacosSpecific,
-    SafetyLevel::Safe,
-    "Library/Caches/com.apple.podcasts"
-);
-
-cache_rule!(
-    XcodePlaygroundRule,
-    "Xcode Playground data",
-    Category::MacosSpecific,
-    SafetyLevel::Safe,
-    "Library/Developer/XCPGDevices"
-);
 
 pub fn rules() -> Vec<Box<dyn CleanupRule>> {
     vec![
         Box::new(TimeMachineSnapshotsRule),
         Box::new(XcodeArchivesRule),
-        Box::new(AppleMusicCacheRule),
-        Box::new(PhotosFaceCacheRule),
-        Box::new(PodcastCacheRule),
-        Box::new(XcodePlaygroundRule),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_time_machine_snapshots_are_offered() {
+        let out = "Snapshots for disk /:\ncom.apple.TimeMachine.2026-12-23-101500.local\ncom.apple.os.update-ABCDEF\ncom.vendor.backup.2026\n";
+        assert_eq!(snapshot_dates(out), ["2026-12-23-101500"]);
+    }
 }

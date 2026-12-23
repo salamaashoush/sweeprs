@@ -111,6 +111,8 @@ fn detect_target() -> Result<String> {
         "apple-darwin"
     } else if cfg!(target_os = "linux") {
         "unknown-linux-gnu"
+    } else if cfg!(windows) {
+        "pc-windows-msvc"
     } else {
         bail!("unsupported operating system");
     };
@@ -177,7 +179,7 @@ fn download_release(tag: &str) -> Result<(tempfile::TempDir, PathBuf)> {
         );
     }
 
-    let binary_path = extract_dir.join(BINARY_NAME);
+    let binary_path = extract_dir.join(format!("{BINARY_NAME}{}", env::consts::EXE_SUFFIX));
     if !binary_path.exists() {
         bail!(
             "binary not found after extraction: {}",
@@ -185,60 +187,39 @@ fn download_release(tag: &str) -> Result<(tempfile::TempDir, PathBuf)> {
         );
     }
 
-    // Make executable
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&binary_path)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&binary_path, perms)?;
-    }
-
     Ok((temp_dir, binary_path))
 }
 
-/// Replace the current binary with the new one, with backup/restore on failure.
+/// Put the new binary in the current one's place.
+///
+/// The new file is written beside the old one and renamed over it, so there is
+/// a complete program at that path at every moment. Writing into the running
+/// file instead would crash it on macOS and be refused on Windows, where the
+/// running file can only be renamed out of the way.
 fn replace_binary(current: &Path, new: &Path) -> Result<()> {
-    let backup = current.with_extension("backup");
-
-    // Remove stale backup
-    if backup.exists() {
-        fs::remove_file(&backup).ok();
-    }
-
-    // Create backup
-    fs::copy(current, &backup).context("failed to back up current binary")?;
-
-    // Attempt replacement
-    let result = fs::copy(new, current).context("failed to replace binary");
-
-    // Set permissions
+    let staged = current.with_extension("new");
+    fs::copy(new, &staged).context("failed to write the new binary")?;
     #[cfg(unix)]
-    if result.is_ok() {
+    {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(current)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(current, perms)?;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
     }
+    #[cfg(target_os = "macos")]
+    fix_macos_security(&staged);
 
-    match result {
-        Ok(_) => {
-            fs::remove_file(&backup).ok();
-
-            #[cfg(target_os = "macos")]
-            fix_macos_security(current);
-
-            Ok(())
-        }
-        Err(e) => {
-            // Restore from backup
-            if backup.exists() {
-                fs::copy(&backup, current).ok();
-                fs::remove_file(&backup).ok();
-            }
-            Err(e)
-        }
+    let previous = current.with_extension("old");
+    if cfg!(windows) {
+        let _ = fs::remove_file(&previous);
+        fs::rename(current, &previous).context("failed to move the old binary aside")?;
     }
+    if let Err(e) = fs::rename(&staged, current) {
+        let _ = fs::remove_file(&staged);
+        if cfg!(windows) {
+            let _ = fs::rename(&previous, current);
+        }
+        return Err(e).context("failed to replace binary");
+    }
+    Ok(())
 }
 
 /// Remove quarantine, add provenance marker, and ad-hoc codesign on macOS.
@@ -269,4 +250,21 @@ fn fix_macos_security(binary: &Path) {
         .args(["--force", "--deep", "--sign", "-", path_str])
         .output()
         .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_leaves_the_new_binary_and_nothing_staged() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let current = tmp.path().join("sweeprs");
+        let new = tmp.path().join("download");
+        fs::write(&current, b"old").expect("old");
+        fs::write(&new, b"new").expect("new");
+        replace_binary(&current, &new).expect("replaced");
+        assert_eq!(fs::read(&current).expect("read"), b"new");
+        assert!(!tmp.path().join("sweeprs.new").exists());
+    }
 }

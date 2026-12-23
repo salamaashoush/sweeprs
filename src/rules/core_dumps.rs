@@ -60,14 +60,13 @@ fn scan_core_dir(cores_dir: &std::path::Path, entries: &mut Vec<ScannedEntry>) {
             .to_string_lossy()
             .to_string();
 
-        entries.push(ScannedEntry {
+        entries.push(ScannedEntry::new(
             path,
             size,
-            category: Category::SystemJunk,
-            safety: SafetyLevel::Safe,
-            description: format!("Core dump: {filename} ({})", human_size(size)),
-            item_count: None,
-        });
+            Category::SystemJunk,
+            SafetyLevel::Safe,
+            format!("Core dump: {filename} ({})", human_size(size)),
+        ));
     }
 }
 

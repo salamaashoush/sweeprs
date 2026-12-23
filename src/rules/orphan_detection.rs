@@ -3,7 +3,7 @@ use rayon::prelude::*;
 use crate::config::Config;
 use crate::rules::CleanupRule;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
-use crate::scanner::project_index::PROJECT_INDEX;
+use crate::scanner::project_index;
 use crate::scanner::walker;
 
 /// `(dir_name, marker_file, contents_that_prove_it_is_build_output)`.
@@ -50,7 +50,7 @@ impl CleanupRule for OrphanedNodeModulesRule {
     }
 
     fn scan(&self, _config: &Config) -> Vec<ScannedEntry> {
-        let node_modules_dirs = PROJECT_INDEX.find_dirs_by_name("node_modules");
+        let node_modules_dirs = project_index::current().find_dirs_by_name("node_modules");
 
         node_modules_dirs
             .par_iter()
@@ -71,14 +71,13 @@ impl CleanupRule for OrphanedNodeModulesRule {
                     return None;
                 }
 
-                Some(ScannedEntry {
-                    path: dir.clone(),
+                Some(ScannedEntry::new(
+                    dir.clone(),
                     size,
-                    category: Category::InstalledDeps,
-                    safety: SafetyLevel::Safe,
-                    description: "Orphaned node_modules (no package.json)".to_string(),
-                    item_count: None,
-                })
+                    Category::InstalledDeps,
+                    SafetyLevel::Safe,
+                    "Orphaned node_modules (no package.json)",
+                ))
             })
             .collect()
     }
@@ -99,7 +98,7 @@ impl CleanupRule for OrphanedBuildArtifactsRule {
         ORPHAN_MARKERS
             .par_iter()
             .flat_map(|(dir_name, marker_file, fingerprints)| {
-                let artifact_dirs = PROJECT_INDEX.find_dirs_by_name(dir_name);
+                let artifact_dirs = project_index::current().find_dirs_by_name(dir_name);
 
                 artifact_dirs
                     .par_iter()
@@ -118,14 +117,13 @@ impl CleanupRule for OrphanedBuildArtifactsRule {
                             return None;
                         }
 
-                        Some(ScannedEntry {
-                            path: dir.clone(),
+                        Some(ScannedEntry::new(
+                            dir.clone(),
                             size,
-                            category: Category::BuildArtifact,
-                            safety: SafetyLevel::Safe,
-                            description: format!("Orphaned {dir_name}/ (no {marker_file})"),
-                            item_count: None,
-                        })
+                            Category::BuildArtifact,
+                            SafetyLevel::Safe,
+                            format!("Orphaned {dir_name}/ (no {marker_file})"),
+                        ))
                     })
                     .collect::<Vec<_>>()
             })

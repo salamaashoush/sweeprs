@@ -10,7 +10,6 @@
 //! rewritten in place does not, so a remembered listing is also only trusted
 //! for a day. Measurements taken to see what a delete left behind never use it.
 
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,12 +18,15 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+use crate::sys::{self, Entry, Kind, Sharing};
+
 /// One directory's own contents.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Listing {
     /// Allocated bytes of files with a single link.
     pub files: u64,
-    /// `(inode, link count, bytes)` of files with more than one link.
+    /// `(inode, link count, bytes)` of files with more than one link, and
+    /// the same for files that are one of several APFS clones.
     pub linked: Vec<(u64, u32, u64)>,
     pub subdirs: Vec<String>,
     /// Files, directories and anything else directly inside.
@@ -34,11 +36,11 @@ pub struct Listing {
 /// Below this many entries a directory is cheaper to list than to remember.
 const REMEMBER_FROM: usize = 256;
 const TRUST_FOR: Duration = Duration::from_hours(24);
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Remembered {
-    mtime: (i64, i64),
+    mtime: SystemTime,
     listed_at: u64,
     listing: Listing,
 }
@@ -91,12 +93,12 @@ pub fn persist() {
     };
     if let (Some(parent), Ok(json)) = (path.parent(), serde_json::to_vec(&file)) {
         let _ = std::fs::create_dir_all(parent);
-        let _ = std::fs::write(path, json);
+        let _ = crate::util::write_atomic(&path, &json);
     }
 }
 
-fn mtime(meta: &std::fs::Metadata) -> (i64, i64) {
-    (meta.mtime(), meta.mtime_nsec())
+fn mtime(meta: &std::fs::Metadata) -> SystemTime {
+    meta.modified().unwrap_or(UNIX_EPOCH)
 }
 
 fn recall(dir: &Path, meta: &std::fs::Metadata) -> Option<Listing> {
@@ -136,36 +138,23 @@ fn listing(dir: &Path, root_dev: u64, use_memory: bool) -> Option<Listing> {
     Some(listing)
 }
 
-#[cfg(target_os = "macos")]
-fn list_dir(dir: &Path, root_dev: u64) -> Option<Listing> {
-    super::bulk_stat::list_dir(dir, root_dev)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn list_dir(dir: &Path, root_dev: u64) -> Option<Listing> {
+fn list_dir(dir: &Path, device: u64) -> Option<Listing> {
     let mut listing = Listing::default();
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+    for Entry { name, stat } in sys::read_dir(dir).ok()? {
         listing.entries += 1;
-        let Ok(meta) = entry.path().symlink_metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            if meta.dev() == root_dev {
-                listing
-                    .subdirs
-                    .push(entry.file_name().to_string_lossy().into_owned());
+        match (stat.kind, stat.sharing) {
+            // Another volume's files are not freed by deleting this tree.
+            (Kind::Dir, _) if stat.device == device => {
+                listing.subdirs.push(name.to_string_lossy().into_owned());
             }
-        } else if meta.is_file() {
-            let size = meta.blocks() * 512;
-            if meta.nlink() > 1 {
-                listing.linked.push((
-                    meta.ino(),
-                    u32::try_from(meta.nlink()).unwrap_or(u32::MAX),
-                    size,
-                ));
-            } else {
-                listing.files += size;
+            (Kind::File, Sharing::No) => listing.files += stat.allocated,
+            (Kind::File, Sharing::Whole { id, count }) => {
+                listing.linked.push((id, count, stat.allocated));
             }
+            (Kind::File, Sharing::Partly) => {
+                listing.files += sys::unshared(&dir.join(name), stat.allocated);
+            }
+            _ => {}
         }
     }
     Some(listing)
@@ -240,13 +229,15 @@ fn walk(dir: &Path, tally: &mut Tally, root_dev: u64, depth: usize, use_memory: 
 /// `use_memory` lets unchanged large directories be read from the listings
 /// remembered by earlier scans.
 pub fn measure(path: &Path, use_memory: bool) -> (u64, usize) {
-    let Ok(meta) = path.metadata() else {
+    // Not followed: removing a symlink removes the link, and what it points at
+    // stays on disk.
+    let Ok(stat) = sys::stat(path) else {
         return (0, 0);
     };
-    if meta.is_file() {
-        return (meta.blocks() * 512, 1);
+    if stat.kind != Kind::Dir {
+        return (stat.allocated, 1);
     }
-    let Some(top) = listing(path, meta.dev(), use_memory) else {
+    let Some(top) = listing(path, stat.device, use_memory) else {
         return (0, 0);
     };
     let mut tally = Tally::default();
@@ -257,7 +248,7 @@ pub fn measure(path: &Path, use_memory: bool) -> (u64, usize) {
         .par_iter()
         .map(|subdir| {
             let mut local = Tally::default();
-            walk(subdir, &mut local, meta.dev(), 1, use_memory);
+            walk(subdir, &mut local, stat.device, 1, use_memory);
             local
         })
         .collect();
@@ -336,6 +327,44 @@ mod tests {
         // ...and dropped once an entry is added, which moves the mtime.
         write(&tree.join("new"), 4096);
         assert_eq!(measure(&tree, true).0, first + 4096);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clones_count_once_when_every_copy_is_in_the_tree() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tree = tmp.path().join("tree");
+        std::fs::create_dir_all(tree.join("copy")).expect("tree");
+        write(&tree.join("original"), 4 * MIB);
+        let clone = |to: &Path| {
+            let copied = std::process::Command::new("cp")
+                .arg("-c")
+                .arg(tree.join("original"))
+                .arg(to)
+                .status()
+                .expect("cp");
+            assert!(copied.success());
+        };
+        clone(&tree.join("copy/clone"));
+        let size = measure(&tree, false).0;
+        assert!((4 * MIB as u64..5 * MIB as u64).contains(&size), "{size}");
+
+        clone(&tmp.path().join("outside"));
+        let size = measure(&tree, false).0;
+        assert!(size < MIB as u64, "a copy outside keeps the blocks: {size}");
+    }
+
+    #[test]
+    fn a_symlink_is_worth_only_itself() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).expect("dir");
+        write(&real.join("big"), MIB);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, tmp.path().join("target")).expect("link");
+            assert!(measure(&tmp.path().join("target"), false).0 < 4097);
+        }
     }
 
     #[test]

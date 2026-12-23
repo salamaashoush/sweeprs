@@ -5,6 +5,7 @@ use std::process::Command;
 /// On macOS, uses `osascript` with `display notification` `AppleScript`.
 /// On Linux, calls the freedesktop `org.freedesktop.Notifications` D-Bus interface
 /// via `gdbus` (glib2, always present), falling back to `notify-send` (libnotify).
+/// On Windows, shows a balloon tip through `PowerShell`.
 pub fn send_notification(title: &str, message: &str) {
     #[cfg(target_os = "macos")]
     {
@@ -19,6 +20,26 @@ pub fn send_notification(title: &str, message: &str) {
             Err(e) => {
                 eprintln!("[sweeprs monitor] Failed to spawn notification: {e}");
             }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $icon = New-Object System.Windows.Forms.NotifyIcon; \
+             $icon.Icon = [System.Drawing.SystemIcons]::Information; \
+             $icon.Visible = $true; \
+             $icon.ShowBalloonTip(5000, {}, {}, 'Info'); \
+             Start-Sleep -Seconds 6; $icon.Dispose()",
+            powershell_quote(title),
+            powershell_quote(message),
+        );
+        if let Err(e) = Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .spawn()
+        {
+            eprintln!("[sweeprs monitor] Failed to spawn notification: {e}");
         }
     }
 
@@ -65,6 +86,11 @@ pub fn send_notification(title: &str, message: &str) {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn powershell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 #[cfg(target_os = "macos")]

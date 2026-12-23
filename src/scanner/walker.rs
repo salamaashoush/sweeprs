@@ -31,6 +31,27 @@ fn remember(path: &Path, measured: (u64, usize)) {
     }
 }
 
+/// The paths directly in `dir`, or none if it cannot be read.
+pub fn children(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect()
+}
+
+/// The directories directly in `dir`. A link to one is not one.
+pub fn subdirs(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect()
+}
+
 /// Space a single file actually occupies, in allocated blocks.
 ///
 /// `metadata().len()` is the logical length, which for a sparse file -- a
@@ -40,8 +61,7 @@ fn remember(path: &Path, measured: (u64, usize)) {
 /// report two different things depending on whether the entry was a file or a
 /// directory.
 pub fn file_size(path: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    path.metadata().map_or(0, |m| m.blocks() * 512)
+    crate::sys::stat(path).map_or(0, |s| s.allocated)
 }
 
 /// What deleting `path` would free, in allocated bytes.

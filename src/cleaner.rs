@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -19,54 +20,6 @@ use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
 use crate::util;
 use crate::virtual_entry;
 
-/// Remove a directory tree, handling common edge cases:
-/// - Read-only files/dirs (Go modules, `node_modules/.cache`): chmod before retry
-/// - Dirs recreated by running apps (Chrome cache): retry once after short delay
-fn remove_dir_robust(path: &Path) -> io::Result<()> {
-    match std::fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            // Go modules and some caches have read-only dirs. Make writable and retry.
-            fix_permissions(path);
-            std::fs::remove_dir_all(path)
-        }
-        Err(e) if e.raw_os_error() == Some(if cfg!(target_os = "macos") { 66 } else { 39 }) /* ENOTEMPTY */ => {
-            // Race: an app (e.g. Chrome) recreated files during deletion. Retry once.
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            std::fs::remove_dir_all(path)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// Give the owner write access to every directory in a tree so it can be deleted.
-///
-/// Unlinking needs write permission on the parent directory only, so files are
-/// left alone. Only the owner bit is added: `set_readonly(false)` adds the group
-/// and world write bits too on Unix, and a daemon that finds its socket
-/// directory world-writable refuses to use it.
-fn fix_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let walker = ignore::WalkBuilder::new(path)
-        .hidden(false)
-        .ignore(false)
-        .git_ignore(false)
-        .build();
-    for entry in walker.flatten() {
-        if !entry.file_type().is_some_and(|t| t.is_dir()) {
-            continue;
-        }
-        let p = entry.path();
-        if let Ok(meta) = p.symlink_metadata() {
-            let mode = meta.permissions().mode();
-            if mode & 0o200 == 0 {
-                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode | 0o200));
-            }
-        }
-    }
-}
-
 /// What to do with cleaned entries.
 pub enum CleanAction {
     /// Delete entries permanently.
@@ -80,7 +33,8 @@ pub struct CleanOptions {
     pub dry_run: bool,
     pub detail: output::Detail,
     pub skip_confirm: bool,
-    pub include_unsafe: bool,
+    /// Entries less safe than this are left out.
+    pub max_safety: SafetyLevel,
     pub action: CleanAction,
     /// Rules that stand for a command rather than a path read their thresholds
     /// back out of the config at clean time.
@@ -88,33 +42,20 @@ pub struct CleanOptions {
 }
 
 pub fn clean(entries: &[ScannedEntry], options: &CleanOptions) -> Result<()> {
-    let filtered: Vec<&ScannedEntry> = if options.include_unsafe {
-        entries
-            .iter()
-            .filter(|e| e.safety != SafetyLevel::Error)
-            .collect()
-    } else {
-        entries
-            .iter()
-            .filter(|e| e.safety == SafetyLevel::Safe)
-            .collect()
-    };
+    let filtered: Vec<&ScannedEntry> = entries
+        .iter()
+        .filter(|e| e.safety <= options.max_safety && e.safety != SafetyLevel::Error)
+        .collect();
 
     if filtered.is_empty() {
-        if !options.include_unsafe && !entries.is_empty() {
-            let skipped: u64 = entries.iter().map(|e| e.size).sum();
-            println!(
-                "{} {}",
-                "No safe items to clean.".dim(),
-                format!(
-                    "{} in caution/danger items held back; add {} to include them.",
-                    util::human_size(skipped),
-                    "--all".bold()
-                )
-                .dim()
-            );
-        } else {
+        let held_back = held_back(entries, options.max_safety);
+        if held_back.is_empty() {
             println!("{}", "Nothing to clean.".dim());
+        } else {
+            println!(
+                "{}",
+                format!("Nothing to clean. {}", held_back_note(&held_back)).dim()
+            );
         }
         return Ok(());
     }
@@ -157,7 +98,26 @@ pub fn clean(entries: &[ScannedEntry], options: &CleanOptions) -> Result<()> {
         CleanAction::Archive(dir) => (true, dir.as_deref()),
         CleanAction::Delete => (false, None),
     };
-    delete_entries(&to_clean, clean_size, archive, archive_dir, &options.config);
+    let open_files = in_use::OpenFiles::snapshot();
+    if open_files.is_none() {
+        // With somebody at the prompt a warning will do. Unattended, nobody is
+        // there to see a program lose the files it is using.
+        if options.skip_confirm {
+            anyhow::bail!("Could not list open files, so nothing was deleted.");
+        }
+        println!(
+            "{}",
+            "Could not list open files; items in use will not be skipped.".yellow()
+        );
+    }
+    delete_entries(
+        &to_clean,
+        clean_size,
+        archive,
+        archive_dir,
+        &options.config,
+        open_files.as_ref(),
+    );
     Ok(())
 }
 
@@ -185,25 +145,38 @@ fn print_clean_summary(
     output::rule();
     output::print_totals(filtered, category_groups.len(), "");
 
-    if !options.include_unsafe {
-        let held_back: Vec<&ScannedEntry> = all_entries
-            .iter()
-            .filter(|e| e.safety != SafetyLevel::Safe && e.safety != SafetyLevel::Error)
-            .collect();
-        if !held_back.is_empty() {
-            let size: u64 = held_back.iter().map(|e| e.size).sum();
-            println!(
-                "  {}",
-                format!(
-                    "Not included: {} caution/danger items, {}. Add {} to include them.",
-                    held_back.len(),
-                    util::human_size(size),
-                    "--all".bold()
-                )
-                .dim()
-            );
-        }
+    let held_back = held_back(all_entries, options.max_safety);
+    if !held_back.is_empty() {
+        println!("  {}", held_back_note(&held_back).dim());
     }
+}
+
+/// Entries a clean at `max_safety` leaves out.
+fn held_back(entries: &[ScannedEntry], max_safety: SafetyLevel) -> Vec<&ScannedEntry> {
+    entries
+        .iter()
+        .filter(|e| e.safety > max_safety && e.safety != SafetyLevel::Error)
+        .collect()
+}
+
+fn held_back_note(held_back: &[&ScannedEntry]) -> String {
+    let size: u64 = held_back.iter().map(|e| e.size).sum();
+    let levels = if held_back.iter().any(|e| e.safety == SafetyLevel::Caution) {
+        "caution/danger"
+    } else {
+        "danger"
+    };
+    format!(
+        "Not included: {} {levels} {}, {}. Add {} to include them.",
+        held_back.len(),
+        if held_back.len() == 1 {
+            "item"
+        } else {
+            "items"
+        },
+        util::human_size(size),
+        "--all".bold()
+    )
 }
 
 /// What the user chose at the confirmation prompt.
@@ -320,120 +293,205 @@ fn local_snapshot_count() -> usize {
     crate::scanner::cli_cache::get("tmutil_snapshots").map_or(0, |r| {
         r.stdout
             .lines()
-            .filter(|l| l.contains("com.apple."))
+            .filter(|l| l.contains("com.apple.TimeMachine."))
             .count()
     })
 }
 
-/// Check if a filesystem path requires root privileges to modify.
-///
-/// For a path that exists the filesystem answers: removing it takes owning it
-/// and being able to write to its parent. A name such as `/private/var/` says
-/// nothing on its own, since every user's temp directory lives under it.
-pub fn needs_root(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
+/// How cleaning one entry went.
+#[derive(Default)]
+pub struct Cleaned {
+    pub freed: u64,
+    /// Why some or all of it is still there, when nothing went wrong.
+    pub kept: Option<String>,
+    pub error: Option<String>,
+}
 
-    if let Ok(meta) = path.symlink_metadata() {
-        let uid = nix::unistd::getuid().as_raw();
-        if uid == 0 {
-            return false;
+impl Cleaned {
+    fn kept(reason: impl Into<String>) -> Self {
+        Self {
+            kept: Some(reason.into()),
+            ..Self::default()
         }
-        let parent_writable = path.parent().is_some_and(|parent| {
-            nix::unistd::access(parent, nix::unistd::AccessFlags::W_OK).is_ok()
-        });
-        return meta.uid() != uid || !parent_writable;
     }
-    let path_str = path.display().to_string();
-    // System directories that require elevated permissions
-    path_str.starts_with("/Library/")
-        || path_str.starts_with("/System/")
-        || path_str.starts_with("/private/var/")
-        || path_str.starts_with("/var/cache/apt/")
-        || path_str.starts_with("/var/cache/dnf/")
-        || path_str.starts_with("/var/cache/pacman/")
-        || path_str.starts_with("/var/cache/zypp/")
-        || path_str.starts_with("/var/log/journal/")
-        || path_str.starts_with("/var/lib/systemd/")
-        || path_str.starts_with("/boot/")
-        || path_str.starts_with("/usr/lib/modules/")
+
+    fn failed(error: impl Into<String>) -> Self {
+        Self {
+            error: Some(error.into()),
+            ..Self::default()
+        }
+    }
+}
+
+/// Caches a program can lose part of while it runs. Anything else is one
+/// thing: half a toolchain or half a `node_modules` is worse than none.
+fn can_go_in_part(entry: &ScannedEntry) -> bool {
+    entry.safety < SafetyLevel::Danger
+        && matches!(
+            entry.category,
+            Category::PackageCache
+                | Category::BrowserCache
+                | Category::IdeCache
+                | Category::AppCache
+                | Category::AiTools
+        )
+}
+
+/// Clean one entry, whatever kind it is, and record it.
+///
+/// `remove` deletes a path that nothing is using; the TUI passes one that
+/// reports progress.
+pub fn clean_entry(
+    entry: &ScannedEntry,
+    config: &Config,
+    open: Option<&in_use::OpenFiles>,
+    remove: &dyn Fn(&Path) -> io::Result<()>,
+) -> Cleaned {
+    if entry.safety == SafetyLevel::Error {
+        return Cleaned::kept("kept by its rule");
+    }
+    if virtual_entry::is_virtual(&entry.path) {
+        let path = entry.path.display().to_string();
+        return match virtual_entry::clean(&path, config, open) {
+            Ok(freed) => {
+                let freed = freed.unwrap_or(entry.size);
+                journal::record(entry, freed);
+                Cleaned {
+                    freed,
+                    ..Cleaned::default()
+                }
+            }
+            Err(e) => Cleaned::failed(e.to_string()),
+        };
+    }
+    if !crate::sys::may_remove(&entry.path) {
+        return Cleaned::kept(if cfg!(windows) {
+            "requires administrator rights"
+        } else {
+            "requires sudo"
+        });
+    }
+    if entry.path.symlink_metadata().is_err() {
+        return Cleaned::default();
+    }
+    if let Err(refusal) = guard::check(&entry.path) {
+        return Cleaned::failed(refusal.to_string());
+    }
+
+    let holder = open.and_then(|open| open.held_under(&entry.path));
+    let mut parts_in_use = 0;
+    let result = match &holder {
+        Some(_) if can_go_in_part(entry) => {
+            crate::removal::remove(&entry.path, open).and_then(|left| {
+                parts_in_use = left.in_use;
+                finish(left)
+            })
+        }
+        Some(holder) => return Cleaned::kept(format!("in use by {}", holder.program)),
+        None => {
+            let temporary = matches!(
+                entry.category,
+                Category::SystemJunk | Category::AgentLeftovers | Category::AgentSession
+            );
+            if temporary && let Some(worker) = open.and_then(|o| o.working_under(&entry.path)) {
+                return Cleaned::kept(format!("{} is running in it", worker.program));
+            }
+            remove(&entry.path)
+        }
+    };
+
+    let freed = measure_freed(entry);
+    if freed > 0 {
+        journal::record(entry, freed);
+    }
+    let still_there = entry.path.symlink_metadata().is_ok();
+    Cleaned {
+        freed,
+        kept: holder.filter(|_| result.is_ok() && still_there).map(|h| {
+            format!(
+                "{} in use by {}",
+                output::plural(parts_in_use, "part", "parts"),
+                h.program
+            )
+        }),
+        error: result.err().map(|e| e.to_string()),
+    }
+}
+
+/// Turn what a removal left behind into an error, unless a program holds it.
+fn finish(left: crate::removal::Leftover) -> io::Result<()> {
+    match left.first_error {
+        None => Ok(()),
+        Some((path, e)) => Err(io::Error::new(
+            e.kind(),
+            format!(
+                "{} could not be removed; first {}: {e}",
+                output::plural(left.failed, "item", "items"),
+                util::tilde_path(&path)
+            ),
+        )),
+    }
+}
+
+/// Entries inside another selected entry, then the rest. Cleaning both at once
+/// would have two threads deleting the same files.
+pub fn nested_first<'a>(
+    entries: &[&'a ScannedEntry],
+) -> (Vec<&'a ScannedEntry>, Vec<&'a ScannedEntry>) {
+    let paths: rustc_hash::FxHashSet<&Path> = entries.iter().map(|e| e.path.as_path()).collect();
+    entries.iter().partition(|e| {
+        !virtual_entry::is_virtual(&e.path) && e.path.ancestors().skip(1).any(|p| paths.contains(p))
+    })
+}
+
+fn free_space() -> Option<u64> {
+    crate::platform::get_disk_usage(&sysinfo::Disks::new_with_refreshed_list())
+        .map(|(_, available)| available)
 }
 
 #[allow(clippy::too_many_lines)]
-fn delete_entries(
-    entries: &[&ScannedEntry],
+fn delete_entries<'e>(
+    entries: &[&'e ScannedEntry],
     total_size: u64,
     archive: bool,
     archive_dir: Option<&Path>,
     config: &Config,
+    open: Option<&in_use::OpenFiles>,
 ) {
-    // Separate entries into fast (parallel filesystem ops) and slow (sequential git-gc, docker)
-    let mut fast_entries: Vec<&ScannedEntry> = Vec::new();
-    let mut slow_entries: Vec<&ScannedEntry> = Vec::new();
-    let mut skipped_entries: Vec<(&ScannedEntry, &str)> = Vec::new();
+    let free_before = free_space();
 
-    let open_files = in_use::OpenFiles::snapshot();
-    if open_files.is_none() {
-        println!(
-            "{}",
-            "Could not list open files; items in use will not be skipped.".yellow()
+    let mut skipped: Vec<(&'e ScannedEntry, String)> = Vec::new();
+    let (slow_entries, path_entries): (Vec<&'e ScannedEntry>, Vec<&'e ScannedEntry>) = entries
+        .iter()
+        .partition(|e| virtual_entry::is_virtual(&e.path));
+    let slow_entries = if archive {
+        // These stand for a command, not a directory: there is nothing to put
+        // in a tarball. Running them anyway would delete the very data the user
+        // asked to keep a copy of.
+        skipped.extend(
+            slow_entries
+                .into_iter()
+                .map(|e| (e, "cannot be archived".to_owned())),
         );
-    }
-
-    for entry in entries {
-        if virtual_entry::is_virtual(&entry.path) {
-            // These stand for a command, not a directory: there is nothing to
-            // put in a tarball. Running them anyway would delete the very data
-            // the user asked to keep a copy of.
-            if archive {
-                skipped_entries.push((entry, "cannot be archived"));
-            } else {
-                slow_entries.push(entry);
-            }
-        } else if needs_root(&entry.path) {
-            skipped_entries.push((entry, "requires sudo"));
-        } else if open_files
-            .as_ref()
-            .is_some_and(|open| open.held_under(&entry.path).is_some())
-        {
-            skipped_entries.push((entry, "in use by a running process"));
-        } else {
-            fast_entries.push(entry);
-        }
-    }
-
-    // Report skipped items upfront
-    if !skipped_entries.is_empty() {
-        println!();
-        for (entry, reason) in &skipped_entries {
-            println!(
-                "  {} {}  {}",
-                "–".yellow(),
-                virtual_entry::display(&entry.path),
-                format!("skipped, {reason}").dim()
-            );
-        }
-    }
-
-    let actionable_count = fast_entries.len() + slow_entries.len();
-    if actionable_count == 0 {
-        println!(
-            "\n{}",
-            "Nothing to clean: every selected item was skipped.".dim()
-        );
-        return;
-    }
+        Vec::new()
+    } else {
+        slow_entries
+    };
 
     let started = Instant::now();
     let cleaned = AtomicU64::new(0);
-    let errors: Mutex<Vec<(PathBuf, io::Error)>> = Mutex::new(Vec::new());
+    let gone = std::sync::atomic::AtomicUsize::new(0);
+    let kept: Mutex<Vec<(&'e ScannedEntry, String)>> = Mutex::new(skipped);
+    let errors: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 
     let action = if archive { "Archiving" } else { "Cleaning" };
 
-    let slow_failures = run_slow_operations(&slow_entries, &cleaned, config);
+    let slow_failures = run_slow_operations(&slow_entries, &cleaned, config, open);
+    gone.fetch_add(slow_entries.len() - slow_failures, Ordering::Relaxed);
 
-    // Phase 2: fast parallel filesystem deletions with progress bar
-    if !fast_entries.is_empty() {
-        let bar = ProgressBar::new(fast_entries.len() as u64);
+    // Phase 2: parallel filesystem deletions with progress bar
+    if !path_entries.is_empty() {
+        let bar = ProgressBar::new(path_entries.len() as u64);
         bar.set_style(
             ProgressStyle::with_template(&format!(
                 "  {{spinner:.cyan}} {action} {{bar:30.cyan/dim}} {{pos}}/{{len}}  {{wide_msg:.dim}}"
@@ -441,49 +499,62 @@ fn delete_entries(
             .expect("valid template")
             .progress_chars("━╸─"),
         );
+        bar.enable_steady_tick(Duration::from_millis(120));
 
-        fast_entries.par_iter().for_each(|entry| {
-            let short_path = util::tilde_path(&entry.path);
-            bar.set_message(short_path.clone());
-
-            let result = if archive && entry.path.is_dir() {
-                archive_directory(&entry.path, archive_dir)
-            } else if entry.path.is_dir() || entry.path.is_file() {
-                delete_path(&entry.path)
-            } else {
-                bar.inc(1);
-                return;
-            };
-
-            let freed = measure_freed(entry, &result);
-            match result {
-                Ok(()) => {
-                    journal::record(entry, freed);
-                    let total = cleaned.fetch_add(freed, Ordering::Relaxed) + freed;
-                    bar.set_message(format!(
-                        "{} / {}",
-                        util::human_size(total),
-                        util::human_size(total_size),
-                    ));
+        let clean_one = |entry: &'e ScannedEntry| {
+            bar.set_message(util::tilde_path(&entry.path));
+            let outcome = clean_entry(entry, config, open, &|path| {
+                if archive {
+                    archive_path(path, archive_dir)
+                } else {
+                    delete_path(path)
                 }
-                Err(e) => {
-                    if freed > 0 {
-                        journal::record(entry, freed);
-                        cleaned.fetch_add(freed, Ordering::Relaxed);
-                    }
-                    errors.lock().unwrap().push((entry.path.clone(), e));
-                }
+            });
+            let total = cleaned.fetch_add(outcome.freed, Ordering::Relaxed) + outcome.freed;
+            if outcome.freed > 0 || (outcome.kept.is_none() && outcome.error.is_none()) {
+                gone.fetch_add(1, Ordering::Relaxed);
             }
+            if let Some(reason) = outcome.kept {
+                if let Ok(mut kept) = kept.lock() {
+                    kept.push((entry, reason));
+                }
+            } else if let Some(error) = outcome.error
+                && let Ok(mut errors) = errors.lock()
+            {
+                errors.push((entry.path.clone(), error));
+            }
+            bar.set_message(format!(
+                "{} / {}",
+                util::human_size(total),
+                util::human_size(total_size),
+            ));
             bar.inc(1);
-        });
+        };
+        let (nested, outer) = nested_first(&path_entries);
+        nested.into_par_iter().for_each(clean_one);
+        outer.into_par_iter().for_each(clean_one);
 
         bar.finish_and_clear();
     }
 
     let cleaned = cleaned.load(Ordering::Relaxed);
-    let errors = errors.into_inner().unwrap();
+    let succeeded = gone.into_inner();
+    let kept = kept
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let errors = errors
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let failed = errors.len() + slow_failures;
-    let succeeded = actionable_count - failed;
+
+    for (entry, reason) in &kept {
+        println!(
+            "  {} {}  {}",
+            "–".yellow(),
+            virtual_entry::display(&entry.path),
+            format!("kept, {reason}").dim()
+        );
+    }
 
     let verb = if archive { "Archived" } else { "Freed" };
     println!();
@@ -512,6 +583,19 @@ fn delete_entries(
             );
         }
     }
+    // The sum above is what the deleted files occupied. What the disk says is
+    // the answer: snapshots, clones and other programs all move it.
+    if let (Some(before), Some(after)) = (free_before, free_space()) {
+        println!(
+            "  {}",
+            format!(
+                "Free space: {} before, {} now",
+                util::human_size(before),
+                util::human_size(after)
+            )
+            .dim()
+        );
+    }
     if let Some(log) = journal::path() {
         println!(
             "  {}",
@@ -519,13 +603,11 @@ fn delete_entries(
         );
     }
 
-    if !skipped_entries.is_empty() {
-        let skipped_size: u64 = skipped_entries.iter().map(|(e, _)| e.size).sum();
+    if !kept.is_empty() {
         println!(
-            "  {} {}, {} {}",
-            "Skipped".yellow(),
-            output::plural(skipped_entries.len(), "item", "items"),
-            util::human_size(skipped_size),
+            "  {} {} {}",
+            "Kept".yellow(),
+            output::plural(kept.len(), "item", "items"),
             "(listed above)".dim()
         );
     }
@@ -549,7 +631,7 @@ fn delete_entries(
                 "    {} {}  {}",
                 "✗".red(),
                 virtual_entry::display(path),
-                err.to_string().dim()
+                err.dim()
             );
         }
     }
@@ -562,15 +644,11 @@ fn delete_entries(
 /// cannot launch.
 pub fn delete_path(path: &Path) -> io::Result<()> {
     guard::check(path)?;
-    if path.is_dir() {
-        remove_dir_robust(path)?;
-        if simulator::is_avd_payload(path) {
-            simulator::remove_avd_ini(path);
-        }
-        Ok(())
-    } else {
-        std::fs::remove_file(path)
+    finish(crate::removal::remove(path, None)?)?;
+    if simulator::is_avd_payload(path) {
+        simulator::remove_avd_ini(path);
     }
+    Ok(())
 }
 
 /// Run slow sequential operations (git gc, docker prune, brew cleanup) with per-item spinners.
@@ -578,7 +656,12 @@ pub fn delete_path(path: &Path) -> io::Result<()> {
 /// These are external tools with no progress output of their own once their
 /// stderr is piped, so the spinner carries the elapsed time: a repack that takes
 /// four minutes has to look like work in progress, not like a hang.
-fn run_slow_operations(entries: &[&ScannedEntry], cleaned: &AtomicU64, config: &Config) -> usize {
+fn run_slow_operations(
+    entries: &[&ScannedEntry],
+    cleaned: &AtomicU64,
+    config: &Config,
+    open: Option<&in_use::OpenFiles>,
+) -> usize {
     if entries.is_empty() {
         return 0;
     }
@@ -598,134 +681,141 @@ fn run_slow_operations(entries: &[&ScannedEntry], cleaned: &AtomicU64, config: &
         spinner.enable_steady_tick(Duration::from_millis(80));
 
         let started = Instant::now();
-        let result = virtual_entry::clean(&path_str, config, config.git_gc_timeout());
+        let outcome = clean_entry(entry, config, open, &delete_path);
         let elapsed = started.elapsed();
 
         spinner.finish_and_clear();
 
-        match result {
-            Ok(freed) => {
-                let freed = freed.unwrap_or(entry.size);
-                journal::record(entry, freed);
-                cleaned.fetch_add(freed, Ordering::Relaxed);
-                println!(
-                    "  {} {display}  {}",
-                    "✓".green(),
-                    format!(
-                        "freed {} · {:.1}s",
-                        util::human_size(freed),
-                        elapsed.as_secs_f64()
-                    )
-                    .dim(),
-                );
-            }
-            Err(e) => {
-                failures += 1;
-                println!("  {} {display}  {}", "✗".red(), e.to_string().dim());
-            }
+        if let Some(e) = outcome.error {
+            failures += 1;
+            println!("  {} {display}  {}", "✗".red(), e.dim());
+        } else {
+            cleaned.fetch_add(outcome.freed, Ordering::Relaxed);
+            println!(
+                "  {} {display}  {}",
+                "✓".green(),
+                format!(
+                    "freed {} · {:.1}s",
+                    util::human_size(outcome.freed),
+                    elapsed.as_secs_f64()
+                )
+                .dim(),
+            );
         }
     }
     failures
 }
 
-/// Measure how many bytes were freed by a clean operation on an entry.
-pub fn measure_freed(entry: &ScannedEntry, result: &Result<(), io::Error>) -> u64 {
-    if result.is_ok() && !entry.path.exists() {
-        // Fully removed
+/// How many bytes went, from what is left of the entry.
+fn measure_freed(entry: &ScannedEntry) -> u64 {
+    if entry.path.symlink_metadata().is_err() {
         return entry.size;
     }
-    if entry.path.exists() {
-        let remaining = if entry.path.is_dir() {
-            crate::scanner::walker::dir_size_uncached(&entry.path)
-        } else {
-            crate::scanner::walker::file_size(&entry.path)
-        };
-        entry.size.saturating_sub(remaining)
-    } else {
-        entry.size
-    }
+    entry
+        .size
+        .saturating_sub(crate::scanner::walker::dir_size_uncached(&entry.path))
 }
 
-/// Compress a directory into a .tar.zst (or .tar.gz fallback) archive, then remove the original.
-/// If `archive_dir` is Some, the archive is placed there; otherwise next to the original.
-fn archive_directory(dir: &Path, archive_dir: Option<&Path>) -> io::Result<()> {
-    guard::check(dir)?;
-    let dir_name = dir
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no directory name"))?
-        .to_string_lossy();
-
-    let parent = dir
+/// Compress `path` into a .tar.zst (or .tar.gz) archive, then remove it.
+///
+/// The original goes only once the archive is written, closed and readable
+/// again. An archive of the same name is never replaced.
+fn archive_path(path: &Path, archive_dir: Option<&Path>) -> io::Result<()> {
+    guard::check(path)?;
+    let invalid = |what| io::Error::new(io::ErrorKind::InvalidInput, what);
+    let name = path.file_name().ok_or_else(|| invalid("no file name"))?;
+    let parent = path
         .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent directory"))?;
-
+        .ok_or_else(|| invalid("no parent directory"))?;
     let dest_dir = archive_dir.unwrap_or(parent);
-
-    // Ensure destination directory exists
-    if !dest_dir.exists() {
-        std::fs::create_dir_all(dest_dir)?;
+    if dest_dir.starts_with(path) {
+        return Err(invalid("the archive directory is inside what it archives"));
     }
+    std::fs::create_dir_all(dest_dir)?;
 
-    // Try zstd first (faster, better compression), fall back to gzip
-    let has_zstd = std::process::Command::new("zstd")
+    let has_zstd = Command::new("zstd")
         .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
+    let extension = if has_zstd { "tar.zst" } else { "tar.gz" };
+    let name_text = name.to_string_lossy();
+    let archive = (0..1000)
+        .map(|n| match n {
+            0 => dest_dir.join(format!("{name_text}.{extension}")),
+            n => dest_dir.join(format!("{name_text}.{n}.{extension}")),
+        })
+        .find(|p| p.symlink_metadata().is_err())
+        .ok_or_else(|| io::Error::other("too many archives of this name"))?;
 
-    if has_zstd {
-        let archive_path = dest_dir.join(format!("{dir_name}.tar.zst"));
-
-        // tar -cf - -C <parent> <dirname> | zstd -T0 -3 -o <archive>
-        let tar = std::process::Command::new("tar")
-            .args(["-cf", "-", "-C", &parent.display().to_string(), &dir_name])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
-
-        let zstd_status = std::process::Command::new("zstd")
-            .args([
-                "-T0",
-                "-3",
-                "--rm",
-                "-o",
-                &archive_path.display().to_string(),
-            ])
-            .stdin(tar.stdout.unwrap())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()?;
-
-        if !zstd_status.success() {
-            // Clean up partial archive
-            let _ = std::fs::remove_file(&archive_path);
-            return Err(io::Error::other("zstd compression failed"));
-        }
-    } else {
-        // Fallback: gzip
-        let archive_path = dest_dir.join(format!("{dir_name}.tar.gz"));
-
-        let status = std::process::Command::new("tar")
-            .args([
-                "-czf",
-                &archive_path.display().to_string(),
-                "-C",
-                &parent.display().to_string(),
-                &dir_name,
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()?;
-
-        if !status.success() {
-            let _ = std::fs::remove_file(&archive_path);
-            return Err(io::Error::other("tar compression failed"));
-        }
+    let written = write_archive(parent, name, &archive, has_zstd);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&archive);
+        return Err(e);
     }
+    delete_path(path)
+}
 
-    // Archive created successfully, remove the original directory
-    remove_dir_robust(dir)
+fn write_archive(
+    parent: &Path,
+    name: &std::ffi::OsStr,
+    archive: &Path,
+    zstd: bool,
+) -> io::Result<()> {
+    let compressor = if zstd { "zstd" } else { "gzip" };
+    let output = std::fs::File::create_new(archive)?;
+    let mut tar = Command::new("tar")
+        .arg("-cf")
+        .arg("-")
+        .arg("-C")
+        .arg(parent)
+        .arg("--")
+        .arg(name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let tar_output = tar
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("tar has no output"))?;
+    let compressed = Command::new(compressor)
+        .args(if zstd {
+            &["-T0", "-3", "-c"][..]
+        } else {
+            &["-c"][..]
+        })
+        .stdin(tar_output)
+        .stdout(output.try_clone()?)
+        .stderr(Stdio::null())
+        .status();
+    // tar's own status is the one that says a file could not be read; the
+    // compressor is content with whatever arrived.
+    let packed = tar.wait()?;
+    if !packed.success() {
+        return Err(io::Error::other(format!(
+            "tar failed ({packed}); original kept"
+        )));
+    }
+    if !compressed?.success() {
+        return Err(io::Error::other(format!(
+            "{compressor} failed; original kept"
+        )));
+    }
+    output.sync_all()?;
+    let intact = Command::new(compressor)
+        .args(["-t", "-q"])
+        .arg(archive)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !intact.success() {
+        return Err(io::Error::other(
+            "the archive does not read back; original kept",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -757,7 +847,7 @@ mod tests {
         let mut failing = listed(Category::BuildArtifact, SafetyLevel::Caution);
         failing.path = PathBuf::from(format!("git-gc:{}", tmp.path().join("nope").display()));
         let mut privileged = listed(Category::LogFile, SafetyLevel::Caution);
-        privileged.path = PathBuf::from("/Library/Logs/acme");
+        privileged.path = PathBuf::from("/usr/lib/acme");
 
         delete_entries(
             &[&removable, &failing, &privileged],
@@ -765,6 +855,7 @@ mod tests {
             false,
             None,
             &Config::default(),
+            None,
         );
 
         assert!(!cache.exists());
@@ -833,58 +924,67 @@ mod tests {
     }
 
     #[test]
-    fn your_own_temp_files_need_no_root_and_system_files_do() {
+    fn an_archive_replaces_a_file_or_directory_only_once_it_reads_back() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let mine = tmp
-            .path()
-            .canonicalize()
-            .expect("canonical")
-            .join("leftover");
-        std::fs::write(&mine, b"x").expect("file");
-        assert!(mine.starts_with("/private/var") || !cfg!(target_os = "macos"));
-        assert!(!needs_root(&mine));
-        assert!(needs_root(Path::new("/usr/bin")));
-        assert!(needs_root(Path::new("/Library/Logs/acme-not-there")));
+        let dir = tmp.path().join("project");
+        std::fs::create_dir(&dir).expect("dir");
+        std::fs::write(dir.join("notes"), b"keep").expect("notes");
+        let file = tmp.path().join("disk.img");
+        std::fs::write(&file, b"image").expect("file");
+        let store = tmp.path().join("archives");
+
+        archive_path(&dir, Some(&store)).expect("archive dir");
+        archive_path(&file, Some(&store)).expect("archive file");
+
+        assert!(!dir.exists() && !file.exists());
+        assert_eq!(std::fs::read_dir(&store).expect("store").count(), 2);
+
+        // The same name again gets a name of its own.
+        std::fs::write(&file, b"another").expect("file");
+        archive_path(&file, Some(&store)).expect("archive again");
+        assert_eq!(std::fs::read_dir(&store).expect("store").count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_tar_cannot_read_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if crate::sys::is_superuser() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("project");
+        std::fs::create_dir(&dir).expect("dir");
+        std::fs::write(dir.join("secret"), b"only copy").expect("file");
+        std::fs::set_permissions(dir.join("secret"), std::fs::Permissions::from_mode(0o000))
+            .expect("chmod");
+
+        assert!(archive_path(&dir, None).is_err());
+        assert!(dir.join("secret").exists());
+        assert!(!tmp.path().join("project.tar.zst").exists());
+        assert!(!tmp.path().join("project.tar.gz").exists());
     }
 
     #[test]
-    fn a_read_only_tree_is_still_deleted() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let target = tmp.path().join("gomod");
-        std::fs::create_dir_all(target.join("pkg")).expect("tree");
-        std::fs::write(target.join("pkg/mod.go"), b"x").expect("file");
-        std::fs::set_permissions(target.join("pkg"), std::fs::Permissions::from_mode(0o555))
-            .expect("chmod");
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o555)).expect("chmod");
-
-        delete_path(&target).expect("delete");
-
-        assert!(!target.exists());
+    fn danger_is_left_out_unless_asked_for() {
+        let danger = listed(Category::Trash, SafetyLevel::Danger);
+        let caution = listed(Category::Docker, SafetyLevel::Caution);
+        let entries = [danger, caution];
+        assert_eq!(held_back(&entries, SafetyLevel::Caution).len(), 1);
+        assert_eq!(held_back(&entries, SafetyLevel::Safe).len(), 2);
+        assert!(held_back(&entries, SafetyLevel::Danger).is_empty());
     }
 
     #[test]
-    fn fixing_permissions_adds_only_the_owner_write_bit_to_directories() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path().join("root");
-        std::fs::create_dir_all(root.join("ipc")).expect("tree");
-        std::fs::write(root.join("ipc/lock"), b"1").expect("file");
-        std::fs::set_permissions(
-            root.join("ipc/lock"),
-            std::fs::Permissions::from_mode(0o400),
-        )
-        .expect("chmod");
-        std::fs::set_permissions(root.join("ipc"), std::fs::Permissions::from_mode(0o500))
-            .expect("chmod");
-
-        fix_permissions(&root);
-
-        let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
-        assert_eq!(mode(&root.join("ipc")), 0o700);
-        assert_eq!(mode(&root.join("ipc/lock")), 0o400);
+    fn a_selection_inside_another_is_cleaned_first() {
+        let mut outer = listed(Category::PackageCache, SafetyLevel::Caution);
+        outer.path = PathBuf::from("/c/tool");
+        let mut inner = listed(Category::PackageCache, SafetyLevel::Safe);
+        inner.path = PathBuf::from("/c/tool/downloads");
+        let (nested, rest) = nested_first(&[&outer, &inner]);
+        assert_eq!(nested[0].path, inner.path);
+        assert_eq!(rest[0].path, outer.path);
     }
 
     #[test]

@@ -12,7 +12,6 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::config::Config;
 use crate::rules::{agent_sessions, brew, docker, empty_dirs, git_data, ide};
@@ -32,11 +31,27 @@ const PREFIXES: &[&str] = &[
     "editor-history:",
     "agent-worktree:",
     "held-space:",
+    "recycle-bin:",
+    crate::rules::temp::SWEEP_PREFIX,
+    "ds-store:",
+    "tm-snapshots:",
+    "nix:",
+    crate::rules::llm::PREFIX,
 ];
 
 pub fn is_virtual(path: &Path) -> bool {
     let path_str = path.display().to_string();
     PREFIXES.iter().any(|p| path_str.starts_with(p))
+}
+
+/// The path a command entry acts on, as in `git-gc:/work/app/.git`.
+pub fn target(path: &Path) -> Option<PathBuf> {
+    let text = path.to_string_lossy();
+    PREFIXES
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+        .map(PathBuf::from)
+        .filter(|target| target.is_absolute())
 }
 
 /// How an entry should be shown to the user.
@@ -92,8 +107,28 @@ pub fn label(path_str: &str) -> String {
             util::tilde_path(&PathBuf::from(root))
         );
     }
+    #[cfg(unix)]
     if let Some(label) = crate::rules::held_space::label(path_str) {
         return label;
+    }
+    #[cfg(windows)]
+    if path_str.starts_with(crate::rules::windows::RECYCLE_BIN) {
+        return "empty the Recycle Bin".to_owned();
+    }
+    if let Some(root) = path_str.strip_prefix(crate::rules::temp::SWEEP_PREFIX) {
+        return format!("sweep small leftovers in {root}");
+    }
+    if path_str.starts_with("ds-store:") {
+        return "remove .DS_Store files".to_owned();
+    }
+    if path_str.starts_with("tm-snapshots:") {
+        return "tmutil deletelocalsnapshots".to_owned();
+    }
+    if let Some(model) = path_str.strip_prefix(crate::rules::llm::PREFIX) {
+        return format!("ollama rm {model}");
+    }
+    if path_str.starts_with("nix:") {
+        return "nix-collect-garbage".to_owned();
     }
     if path_str.starts_with("journal:") {
         return "journalctl --vacuum-size=100M".to_owned();
@@ -115,7 +150,11 @@ pub fn label(path_str: &str) -> String {
 /// The `Ok` payload is the number of bytes actually reclaimed, when the
 /// underlying tool can be asked; `None` means only the scan-time estimate is
 /// available.
-pub fn clean(path_str: &str, config: &Config, git_gc_timeout: Duration) -> io::Result<Option<u64>> {
+pub fn clean(
+    path_str: &str,
+    config: &Config,
+    open: Option<&crate::in_use::OpenFiles>,
+) -> io::Result<Option<u64>> {
     if path_str.starts_with("docker:") {
         return docker::clean_docker_entry(path_str);
     }
@@ -126,7 +165,7 @@ pub fn clean(path_str: &str, config: &Config, git_gc_timeout: Duration) -> io::R
         return crate::rules::simulator::clean_simulator_entry(path_str).map(|()| None);
     }
     if path_str.starts_with("git-gc:") {
-        return git_data::clean_git_gc(path_str, git_gc_timeout);
+        return git_data::clean_git_gc(path_str, config.git_gc_timeout());
     }
     if path_str.starts_with("empty-dirs:") {
         return empty_dirs::clean_empty_dirs(path_str);
@@ -137,8 +176,25 @@ pub fn clean(path_str: &str, config: &Config, git_gc_timeout: Duration) -> io::R
     if path_str.starts_with("agent-worktree:") {
         return agent_sessions::clean_agent_worktree(path_str);
     }
+    if path_str.starts_with("ds-store:") || path_str.starts_with("tm-snapshots:") {
+        return macos_clean(path_str);
+    }
+    if path_str.starts_with(crate::rules::llm::PREFIX) {
+        return crate::rules::llm::clean_model(path_str).map(|()| None);
+    }
+    if path_str.starts_with("nix:") {
+        return crate::rules::virtualization::clean_nix();
+    }
+    if path_str.starts_with(crate::rules::temp::SWEEP_PREFIX) {
+        return crate::rules::temp::clean_sweep(path_str, config, open);
+    }
+    #[cfg(unix)]
     if path_str.starts_with(crate::rules::held_space::PREFIX) {
         return crate::rules::held_space::clean(path_str);
+    }
+    #[cfg(windows)]
+    if path_str.starts_with(crate::rules::windows::RECYCLE_BIN) {
+        return crate::rules::windows::empty_recycle_bin().map(|()| None);
     }
     if path_str.starts_with("journal:") {
         return linux_clean(LinuxCleanup::Journal).map(|()| None);
@@ -157,6 +213,20 @@ pub fn clean(path_str: &str, config: &Config, git_gc_timeout: Duration) -> io::R
         io::ErrorKind::InvalidInput,
         format!("not a virtual entry: {path_str}"),
     ))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_clean(path_str: &str) -> io::Result<Option<u64>> {
+    if path_str.starts_with("ds-store:") {
+        Ok(Some(crate::rules::ds_store::clean()))
+    } else {
+        crate::rules::macos::clean_snapshots(path_str).map(|()| None)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_clean(_path_str: &str) -> io::Result<Option<u64>> {
+    Err(io::Error::other("not supported on this platform"))
 }
 
 #[derive(Clone, Copy)]
@@ -202,14 +272,7 @@ mod tests {
 
     #[test]
     fn cleaning_a_real_path_is_rejected_rather_than_guessed() {
-        assert!(
-            clean(
-                "/Users/me/Library/Caches/foo",
-                &Config::default(),
-                Duration::from_secs(1)
-            )
-            .is_err()
-        );
+        assert!(clean("/Users/me/Library/Caches/foo", &Config::default(), None).is_err());
     }
 
     #[test]
