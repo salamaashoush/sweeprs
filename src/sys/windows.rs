@@ -102,15 +102,23 @@ fn links(path: &Path) -> Sharing {
 }
 
 /// Folders mounted from other volumes are links here, so a drive letter or a
-/// share is all that tells volumes apart.
+/// share is all that tells volumes apart. `\\?\C:` and `c:` are one drive.
 fn volume(path: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = rustc_hash::FxHasher::default();
-    path.components()
-        .next()
-        .map(|c| c.as_os_str().to_ascii_lowercase())
-        .hash(&mut hasher);
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                letter.to_ascii_lowercase().hash(&mut hasher);
+            }
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                server.to_ascii_lowercase().hash(&mut hasher);
+                share.to_ascii_lowercase().hash(&mut hasher);
+            }
+            _ => prefix.as_os_str().hash(&mut hasher),
+        }
+    }
     hasher.finish()
 }
 
@@ -207,6 +215,13 @@ mod tests {
             without_verbatim_prefix(PathBuf::from(r"D:\work")),
             PathBuf::from(r"D:\work")
         );
+    }
+
+    #[test]
+    fn one_drive_is_one_volume_however_it_is_spelled() {
+        let plain = volume(Path::new(r"C:\Users"));
+        assert_eq!(plain, volume(Path::new(r"\\?\c:\Users")));
+        assert_ne!(plain, volume(Path::new(r"D:\Users")));
     }
 
     #[test]

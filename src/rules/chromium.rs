@@ -192,6 +192,7 @@ mod tests {
                     .expect("inside")
                     .display()
                     .to_string()
+                    .replace('\\', "/")
             })
             .collect();
         found.sort();

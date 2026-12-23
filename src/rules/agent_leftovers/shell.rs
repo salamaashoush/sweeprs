@@ -177,7 +177,8 @@ pub fn argv_command(argv: &[String]) -> String {
     }
 }
 
-#[cfg(test)]
+// The records here were written on Unix and name Unix paths.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

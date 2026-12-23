@@ -136,7 +136,9 @@ mod tests {
     use super::*;
 
     fn age(path: &Path, when: SystemTime) {
-        std::fs::File::open(path)
+        std::fs::File::options()
+            .write(true)
+            .open(path)
             .expect("open")
             .set_modified(when)
             .expect("set mtime");

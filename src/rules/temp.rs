@@ -625,7 +625,7 @@ mod tests {
             .iter()
             .map(|o| {
                 let rel = o.path.strip_prefix(root).expect("inside");
-                (rel.display().to_string(), o.level)
+                (rel.display().to_string().replace('\\', "/"), o.level)
             })
             .collect();
         names.sort();
