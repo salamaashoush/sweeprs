@@ -117,31 +117,11 @@ fn is_session_id(name: &str) -> bool {
         })
 }
 
-/// Age of the most recently touched file under `path`.
-///
-/// A session directory's own mtime only tracks its last direct child change, so
-/// a transcript appended to yesterday inside a directory created months ago
-/// would otherwise look abandoned.
-fn newest_mtime(path: &Path) -> Option<SystemTime> {
-    let meta = path.symlink_metadata().ok()?;
-    if !meta.is_dir() {
-        return meta.modified().ok();
-    }
-
-    let mut newest = meta.modified().ok();
-    let Ok(read_dir) = std::fs::read_dir(path) else {
-        return newest;
-    };
-    for entry in read_dir.flatten() {
-        if let Some(child) = newest_mtime(&entry.path()) {
-            newest = Some(newest.map_or(child, |n| n.max(child)));
-        }
-    }
-    newest
-}
-
+/// How long nothing at or below `path` has changed.
 fn idle_for(path: &Path) -> Option<Duration> {
-    SystemTime::now().duration_since(newest_mtime(path)?).ok()
+    let map = crate::scanner::disk_map::current();
+    let newest = walker::newest_change(path, map.as_deref())?;
+    SystemTime::now().duration_since(newest).ok()
 }
 
 fn size_of(path: &Path) -> u64 {

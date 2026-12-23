@@ -581,6 +581,7 @@ mod tests {
             total_size: 20,
             disk_info: None,
             scan_duration_secs: None,
+            scanned_at: None,
         });
         tree.apply_search_filter("rust");
         tree.toggle(RowRef::Category(0));
@@ -603,6 +604,7 @@ mod tests {
             total_size: 20,
             disk_info: None,
             scan_duration_secs: None,
+            scanned_at: None,
         };
         let mut tree = Tree::from_scan_result(&result);
 
@@ -630,6 +632,7 @@ mod tests {
             entries,
             disk_info: None,
             scan_duration_secs: None,
+            scanned_at: None,
         }
     }
 

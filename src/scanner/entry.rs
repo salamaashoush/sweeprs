@@ -1,5 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -262,6 +263,9 @@ pub struct ScanResult {
     pub total_size: u64,
     pub disk_info: Option<DiskInfo>,
     pub scan_duration_secs: Option<f64>,
+    /// When the scan began: what changed later is not what it found.
+    #[serde(default)]
+    pub scanned_at: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

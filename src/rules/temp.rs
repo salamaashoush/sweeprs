@@ -18,6 +18,7 @@
 //!   there to be seen, and only goes when picked by hand.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rayon::prelude::*;
@@ -25,6 +26,7 @@ use rayon::prelude::*;
 use crate::config::Config;
 use crate::in_use::{self, OpenFiles};
 use crate::rules::{CleanupRule, contents};
+use crate::scanner::disk_map::{self, Activity, DiskMap};
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
 use crate::scanner::walker;
 use crate::sys::{self, Kind, Sharing, Stat};
@@ -84,14 +86,14 @@ pub fn is_tagged_cache(dir: &Path) -> bool {
         .is_ok_and(|()| head == *CACHEDIR_SIGNATURE)
 }
 
-fn is_rebuildable(dir: &Path, children: &[sys::Entry]) -> bool {
+fn is_rebuildable(dir: &Path) -> bool {
     let (Some(name), Some(parent)) = (dir.file_name(), dir.parent()) else {
         return false;
     };
     REBUILDABLE
         .iter()
         .any(|(output, beside)| name == *output && parent.join(beside).is_file())
-        || children.iter().any(|c| c.name == "CACHEDIR.TAG") && is_tagged_cache(dir)
+        || is_tagged_cache(dir)
 }
 
 struct Offer {
@@ -107,11 +109,10 @@ struct Offer {
 
 /// What a walk found out about one path.
 struct Survey {
-    newest: SystemTime,
+    activity: Activity,
+    entries: usize,
     /// Something in here is in use, or cannot be judged.
     blocked: bool,
-    occupied: u64,
-    shared: bool,
     offers: Vec<Offer>,
 }
 
@@ -121,6 +122,7 @@ pub struct Surveyor<'a> {
     open: Option<&'a OpenFiles>,
     /// Roots judged on their own, not as part of the one around them.
     apart: Vec<PathBuf>,
+    map: Option<Arc<DiskMap>>,
 }
 
 impl<'a> Surveyor<'a> {
@@ -130,6 +132,7 @@ impl<'a> Surveyor<'a> {
             temp_age,
             open,
             apart: Vec::new(),
+            map: None,
         }
     }
 
@@ -139,10 +142,15 @@ impl<'a> Surveyor<'a> {
 
     fn blocked(&self, occupied: u64) -> Survey {
         Survey {
-            newest: self.now,
+            activity: Activity {
+                newest: self.now,
+                oldest: self.now,
+                occupied,
+                shared: false,
+                special: true,
+            },
+            entries: 1,
             blocked: true,
-            occupied,
-            shared: false,
             offers: Vec::new(),
         }
     }
@@ -158,10 +166,15 @@ impl<'a> Surveyor<'a> {
             return self.blocked(stat.allocated);
         }
         let own = Survey {
-            newest: stat.changed,
+            activity: Activity {
+                newest: stat.changed,
+                oldest: stat.changed,
+                occupied: stat.allocated,
+                shared: stat.sharing != Sharing::No,
+                special: stat.kind == Kind::Socket,
+            },
+            entries: 1,
             blocked: stat.kind == Kind::File && self.is_open(path),
-            occupied: stat.allocated,
-            shared: stat.sharing != Sharing::No,
             offers: Vec::new(),
         };
         if stat.kind == Kind::Dir {
@@ -176,11 +189,18 @@ impl<'a> Surveyor<'a> {
     }
 
     fn survey_dir(&self, dir: &Path, depth: usize, mut own: Survey) -> Survey {
+        let known = self.map.as_ref().and_then(|map| map.activity(dir));
+        if let Some(activity) = known
+            && let Some(settled) = self.settle(dir, depth, &activity)
+        {
+            return settled;
+        }
         let Ok(children) = sys::read_dir(dir) else {
             own.blocked = true;
+            own.activity.special = true;
             return own;
         };
-        let rebuildable = is_rebuildable(dir, &children);
+        let rebuildable = is_rebuildable(dir);
         let surveyed: Vec<Survey> = children
             .par_iter()
             .map(|child| self.survey(&dir.join(&child.name), &child.stat, depth + 1))
@@ -196,11 +216,16 @@ impl<'a> Surveyor<'a> {
                 .iter()
                 .any(|c| PROJECT_FILES.iter().any(|p| c.name == *p));
         for child in surveyed {
-            own.newest = own.newest.max(child.newest);
+            own.activity.add(&child.activity);
+            own.entries += child.entries;
             own.blocked |= child.blocked;
-            own.occupied += child.occupied;
-            own.shared |= child.shared;
             own.offers.extend(child.offers);
+        }
+        if known.is_none()
+            && (own.entries >= Activity::WORTH_KEEPING || depth == 0)
+            && let Some(map) = &self.map
+        {
+            map.add_activity(dir, own.activity);
         }
         if served || rebuildable {
             own.offers.clear();
@@ -212,16 +237,47 @@ impl<'a> Surveyor<'a> {
         if self.open.is_some_and(|o| o.works_in(dir)) {
             own.blocked = true;
         }
-        let mut own = self.offer_whole(dir, own, rebuildable, depth);
+        let own = self.offer_whole(dir, own, rebuildable, depth);
+        self.name_if_huge(dir, own, rebuildable, depth)
+    }
+
+    /// Judge a tree by what is known of it, when that is enough to tell what
+    /// going through it would.
+    fn settle(&self, dir: &Path, depth: usize, activity: &Activity) -> Option<Survey> {
+        if activity.special || self.open.is_some_and(|o| o.touches(dir)) {
+            return None;
+        }
+        let own = Survey {
+            activity: *activity,
+            entries: Activity::WORTH_KEEPING,
+            blocked: false,
+            offers: Vec::new(),
+        };
+        let idle = self.idle(activity.newest);
+        if idle >= REBUILDABLE_AGE.min(self.temp_age) {
+            let rebuildable = is_rebuildable(dir);
+            if rebuildable || idle >= self.temp_age {
+                return Some(self.offer_whole(dir, own, rebuildable, depth));
+            }
+        }
+        // All of it changed within the hour, so no part is quiet for one.
+        if self.idle(activity.oldest) < REBUILDABLE_AGE {
+            return Some(self.name_if_huge(dir, own, false, depth));
+        }
+        None
+    }
+
+    fn name_if_huge(&self, dir: &Path, mut own: Survey, rebuildable: bool, depth: usize) -> Survey {
         // Too busy to offer, too big to pass over in silence.
         let accounted: u64 = own.offers.iter().map(|o| o.occupied).sum();
-        if depth > 0 && own.occupied >= MIN_ACTIVE && accounted < own.occupied / 2 {
+        if depth > 0 && own.activity.occupied >= MIN_ACTIVE && accounted < own.activity.occupied / 2
+        {
             own.offers.push(Offer {
                 path: dir.to_path_buf(),
-                idle: self.idle(own.newest),
+                idle: self.idle(own.activity.newest),
                 rebuildable,
-                occupied: own.occupied,
-                shared: own.shared,
+                occupied: own.activity.occupied,
+                shared: own.activity.shared,
                 level: SafetyLevel::Error,
             });
         }
@@ -233,7 +289,7 @@ impl<'a> Surveyor<'a> {
         if own.blocked || depth > MAX_DEPTH {
             return own;
         }
-        let idle = self.idle(own.newest);
+        let idle = self.idle(own.activity.newest);
         let gate = if rebuildable {
             REBUILDABLE_AGE.min(self.temp_age)
         } else {
@@ -252,8 +308,8 @@ impl<'a> Surveyor<'a> {
             path: path.to_path_buf(),
             idle,
             rebuildable,
-            occupied: own.occupied,
-            shared: own.shared,
+            occupied: own.activity.occupied,
+            shared: own.activity.shared,
             level,
         });
         own
@@ -339,6 +395,7 @@ fn entries_in(surveyor: &Surveyor<'_>, root: &Root) -> Vec<ScannedEntry> {
 
     let mut entries = Vec::new();
     let (mut swept, mut swept_size) = (0usize, 0u64);
+    let mut swept_copies = Vec::new();
     for (offer, size) in sized {
         if offer.level == SafetyLevel::Error {
             let description = format!(
@@ -355,14 +412,15 @@ fn entries_in(surveyor: &Surveyor<'_>, root: &Root) -> Vec<ScannedEntry> {
             && offer.path.parent() == Some(root.path.as_path())
         {
             swept += 1;
+            if root.uniform {
+                swept_copies.push(offer.path);
+            }
             swept_size += size;
         }
     }
     contents::name_repeat_producers(&mut entries);
-    if root.uniform && swept > 0 {
-        // Copies of one version share their blocks; measured together they
-        // count once, and not at all while that version is still installed.
-        swept_size = walker::dir_size(&root.path);
+    if swept > 0 && root.uniform {
+        swept_size = copies_size(&swept_copies);
     }
     if swept > 0 {
         entries.push(entry(
@@ -374,6 +432,49 @@ fn entries_in(surveyor: &Surveyor<'_>, root: &Root) -> Vec<ScannedEntry> {
         ));
     }
     entries
+}
+
+/// What deleting all of `copies` frees.
+///
+/// Thousands of copies of a few versions of one application share their blocks,
+/// so one copy of each version tells what the others hold. Its files go for good
+/// when no more files share them than there are copies to delete; while that
+/// version is still installed, the installation shares them too.
+fn copies_size(copies: &[PathBuf]) -> u64 {
+    let mut versions: rustc_hash::FxHashMap<(u64, SystemTime), Vec<&PathBuf>> =
+        rustc_hash::FxHashMap::default();
+    for copy in copies {
+        // Cloning keeps a file's own time, which differs from build to build.
+        let bundle = walker::subdirs(copy).into_iter().next();
+        let made = bundle
+            .and_then(|b| b.join("Contents/Info.plist").metadata().ok())
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+        if let Some(made) = made {
+            versions.entry(made).or_default().push(copy);
+        }
+    }
+    versions
+        .into_values()
+        .collect::<Vec<_>>()
+        .par_iter()
+        .map(|same| unshared_beyond(same[0], same.len()))
+        .sum()
+}
+
+/// Bytes in `dir` whose files are shared by at most `copies`.
+fn unshared_beyond(dir: &Path, copies: usize) -> u64 {
+    sys::read_dir(dir)
+        .unwrap_or_default()
+        .iter()
+        .map(|entry| match (entry.stat.kind, entry.stat.sharing) {
+            (Kind::Dir, _) => unshared_beyond(&dir.join(&entry.name), copies),
+            (Kind::File, Sharing::No) => entry.stat.allocated * copies as u64,
+            (Kind::File, Sharing::Whole { count, .. }) if count as usize <= copies => {
+                entry.stat.allocated
+            }
+            _ => 0,
+        })
+        .sum()
 }
 
 /// Remove the small leftovers a `temp-sweep:` entry stands for.
@@ -390,6 +491,7 @@ pub fn clean_sweep(
         .iter()
         .find(|r| r.path == path)
         .ok_or_else(|| std::io::Error::other("not a temporary directory"))?;
+    // Without the scan's map: it does not know what happened since.
     let surveyor = surveyor_for(&roots, config.temp_age(), open);
     Ok(Some(sweep(&surveyor, root)))
 }
@@ -529,7 +631,8 @@ fn scan_roots(config: &Config, wanted: Category) -> Vec<ScannedEntry> {
         return Vec::new();
     };
     let roots = roots();
-    let surveyor = surveyor_for(&roots, config.temp_age(), Some(&open));
+    let mut surveyor = surveyor_for(&roots, config.temp_age(), Some(&open));
+    surveyor.map = disk_map::current();
     roots
         .iter()
         .filter(|r| r.category == wanted)
@@ -736,5 +839,61 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1100));
         sweep(&Surveyor::new(Duration::from_secs(1), None), &root);
         assert_eq!(std::fs::read_dir(tmp.path()).expect("dir").count(), 1);
+    }
+
+    #[test]
+    fn what_is_remembered_leads_to_the_same_offers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("scratch/repo");
+        for i in 0..Activity::WORTH_KEEPING {
+            file(&repo.join(format!("node_modules/dep/{i}.js")), 10);
+            file(&repo.join(format!("src/{i}.ts")), 10);
+            file(&tmp.path().join(format!("scratch/notes/{i}.md")), 10);
+        }
+        file(&repo.join("package.json"), 2);
+
+        for ago in [0, 2, 30] {
+            let mut surveyor = after(Duration::from_hours(ago));
+            touch_at(&repo.join("package.json"), surveyor.now);
+            let plain = names(tmp.path(), &surveyor.offers_in(&here(tmp.path())));
+
+            surveyor.map = Some(Arc::new(DiskMap::empty()));
+            let first = names(tmp.path(), &surveyor.offers_in(&here(tmp.path())));
+            let map = surveyor.map.clone().expect("map");
+            assert!(map.activity(&repo.join("node_modules")).is_some());
+            let second = names(tmp.path(), &surveyor.offers_in(&here(tmp.path())));
+
+            assert_eq!(first, plain, "{ago} hours on");
+            assert_eq!(second, plain, "{ago} hours on, from memory");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn copies_of_an_app_are_worth_one_and_only_when_all_go() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let first = tmp.path().join("copy.0");
+        file(&first.join("A.app/Contents/Info.plist"), 4096);
+        file(&first.join("A.app/Contents/MacOS/A"), 2 << 20);
+        let clone = |to: &Path| {
+            let copied = std::process::Command::new("cp")
+                .arg("-Rcp")
+                .arg(&first)
+                .arg(to)
+                .status()
+                .expect("cp");
+            assert!(copied.success());
+        };
+        let mut copies = vec![first.clone()];
+        for i in 1..4 {
+            let copy = tmp.path().join(format!("copy.{i}"));
+            clone(&copy);
+            copies.push(copy);
+        }
+        let all = copies_size(&copies);
+        assert!((2 << 20..3 << 20).contains(&all), "{all}");
+
+        clone(&tmp.path().join("installed"));
+        assert_eq!(copies_size(&copies), 0, "still installed");
     }
 }

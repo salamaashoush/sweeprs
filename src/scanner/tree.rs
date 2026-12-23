@@ -18,6 +18,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+use super::disk_map::Measured;
 use crate::sys::{self, Entry, Kind, Sharing};
 
 /// One directory's own contents.
@@ -28,6 +29,8 @@ pub struct Listing {
     /// `(inode, link count, bytes)` of files with more than one link, and
     /// the same for files that are one of several APFS clones.
     pub linked: Vec<(u64, u32, u64)>,
+    /// Whether files in it share some of their blocks with a clone.
+    pub partly_shared: bool,
     pub subdirs: Vec<String>,
     /// Files, directories and anything else directly inside.
     pub entries: usize,
@@ -36,7 +39,7 @@ pub struct Listing {
 /// Below this many entries a directory is cheaper to list than to remember.
 const REMEMBER_FROM: usize = 256;
 const TRUST_FOR: Duration = Duration::from_hours(24);
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Remembered {
@@ -152,6 +155,7 @@ fn list_dir(dir: &Path, device: u64) -> Option<Listing> {
                 listing.linked.push((id, count, stat.allocated));
             }
             (Kind::File, Sharing::Partly) => {
+                listing.partly_shared = true;
                 listing.files += sys::unshared(&dir.join(name), stat.allocated);
             }
             _ => {}
@@ -169,12 +173,15 @@ fn list_dir(dir: &Path, device: u64) -> Option<Listing> {
 #[derive(Default)]
 struct Tally {
     total: u64,
+    /// Some files share blocks with others, in the tree or outside it.
+    shared: bool,
     linked: FxHashMap<u64, (u32, u32, u64)>,
 }
 
 impl Tally {
     fn add(&mut self, listing: &Listing) {
         self.total += listing.files;
+        self.shared |= listing.partly_shared || !listing.linked.is_empty();
         for &(inode, nlink, size) in &listing.linked {
             self.linked.entry(inode).or_insert((0, nlink, size)).0 += 1;
         }
@@ -182,6 +189,7 @@ impl Tally {
 
     fn merge(&mut self, other: Self) {
         self.total += other.total;
+        self.shared |= other.shared;
         for (inode, (seen, nlink, size)) in other.linked {
             self.linked.entry(inode).or_insert((0, nlink, size)).0 += seen;
         }
@@ -228,17 +236,29 @@ fn walk(dir: &Path, tally: &mut Tally, root_dev: u64, depth: usize, use_memory: 
 ///
 /// `use_memory` lets unchanged large directories be read from the listings
 /// remembered by earlier scans.
-pub fn measure(path: &Path, use_memory: bool) -> (u64, usize) {
+pub fn measure(path: &Path, use_memory: bool) -> Measured {
     // Not followed: removing a symlink removes the link, and what it points at
     // stays on disk.
     let Ok(stat) = sys::stat(path) else {
-        return (0, 0);
+        return Measured {
+            size: 0,
+            entries: 0,
+            shared: false,
+        };
     };
     if stat.kind != Kind::Dir {
-        return (stat.allocated, 1);
+        return Measured {
+            size: stat.allocated,
+            entries: 1,
+            shared: stat.sharing != Sharing::No,
+        };
     }
     let Some(top) = listing(path, stat.device, use_memory) else {
-        return (0, 0);
+        return Measured {
+            size: 0,
+            entries: 0,
+            shared: false,
+        };
     };
     let mut tally = Tally::default();
     tally.add(&top);
@@ -255,7 +275,11 @@ pub fn measure(path: &Path, use_memory: bool) -> (u64, usize) {
     for branch in branches {
         tally.merge(branch);
     }
-    (tally.reclaimable(), entries)
+    Measured {
+        size: tally.reclaimable(),
+        entries,
+        shared: tally.shared,
+    }
 }
 
 #[cfg(test)]
@@ -278,11 +302,11 @@ mod tests {
         write(&tree.join("pkg.js"), MIB);
         std::fs::hard_link(tree.join("pkg.js"), tmp.path().join("store-copy")).expect("link");
 
-        assert_eq!(measure(&tree, false).0, 0);
+        assert_eq!(measure(&tree, false).size, 0);
 
         std::fs::remove_file(tmp.path().join("store-copy")).expect("unlink");
         std::fs::hard_link(tree.join("pkg.js"), tree.join("alias.js")).expect("inner link");
-        let both_inside = measure(&tree, false).0;
+        let both_inside = measure(&tree, false).size;
         assert!(
             (MIB as u64..2 * MIB as u64).contains(&both_inside),
             "{both_inside}"
@@ -299,7 +323,7 @@ mod tests {
         write(&tree.join("b0/file"), MIB);
         std::fs::hard_link(tree.join("b0/file"), tree.join("b9/file")).expect("link");
 
-        let size = measure(&tree, false).0;
+        let size = measure(&tree, false).size;
         assert!((MIB as u64..2 * MIB as u64).contains(&size), "{size}");
     }
 
@@ -311,7 +335,7 @@ mod tests {
         for i in 0..REMEMBER_FROM {
             write(&tree.join(format!("obj{i}")), 4096);
         }
-        let first = measure(&tree, true).0;
+        let first = measure(&tree, true).size;
         assert!(first >= (REMEMBER_FROM * 4096) as u64);
 
         // Pretend the remembered listing says something else: it is trusted
@@ -321,12 +345,12 @@ mod tests {
         {
             remembered.listing.files = 1;
         }
-        assert_eq!(measure(&tree, true).0, 1);
-        assert_eq!(measure(&tree, false).0, first);
+        assert_eq!(measure(&tree, true).size, 1);
+        assert_eq!(measure(&tree, false).size, first);
 
         // ...and dropped once an entry is added, which moves the mtime.
         write(&tree.join("new"), 4096);
-        assert_eq!(measure(&tree, true).0, first + 4096);
+        assert_eq!(measure(&tree, true).size, first + 4096);
     }
 
     #[cfg(target_os = "macos")]
@@ -346,11 +370,11 @@ mod tests {
             assert!(copied.success());
         };
         clone(&tree.join("copy/clone"));
-        let size = measure(&tree, false).0;
+        let size = measure(&tree, false).size;
         assert!((4 * MIB as u64..5 * MIB as u64).contains(&size), "{size}");
 
         clone(&tmp.path().join("outside"));
-        let size = measure(&tree, false).0;
+        let size = measure(&tree, false).size;
         assert!(size < MIB as u64, "a copy outside keeps the blocks: {size}");
     }
 
@@ -363,7 +387,7 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&real, tmp.path().join("target")).expect("link");
-            assert!(measure(&tmp.path().join("target"), false).0 < 4097);
+            assert!(measure(&tmp.path().join("target"), false).size < 4097);
         }
     }
 

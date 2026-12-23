@@ -1,4 +1,5 @@
 pub mod cli_cache;
+pub mod disk_map;
 pub mod entry;
 pub mod project_index;
 pub mod tree;
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use anyhow::Result;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -121,12 +122,14 @@ pub fn scan(config: &Config, categories: Option<&[Category]>, show_progress: boo
         (spinner, ticker)
     });
 
+    let scanned_at = SystemTime::now();
     let start = Instant::now();
     let (mut result, disk_info) = with_disk_info(categories.is_none(), || {
         rules::scan(categories, config, &progress)
     });
     result.scan_duration_secs = Some(start.elapsed().as_secs_f64());
     result.disk_info = disk_info.ok();
+    result.scanned_at = Some(scanned_at);
 
     if let Some((spinner, ticker)) = display {
         let _ = ticker.join();

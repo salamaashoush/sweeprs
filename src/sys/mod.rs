@@ -11,6 +11,8 @@ use std::time::SystemTime;
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_changes;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -112,6 +114,47 @@ pub fn unshared(path: &Path, allocated: u64) -> u64 {
     {
         let _ = path;
         allocated
+    }
+}
+
+/// A place in a volume's change log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Position {
+    /// The log's own name. A new log is a new name, and positions in the old
+    /// one mean nothing in it.
+    pub volume: String,
+    pub event: u64,
+}
+
+/// A directory something was changed in.
+#[derive(Clone, Debug)]
+pub struct Change {
+    pub dir: PathBuf,
+    pub event: u64,
+    /// The log lost detail here: anything below may have changed too.
+    pub below: bool,
+}
+
+/// Where the change log of the volume `path` is on stands now, if it has one.
+pub fn change_position(path: &Path) -> Option<Position> {
+    #[cfg(target_os = "macos")]
+    return macos_changes::position(path);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Every directory at or below `root` something changed in after `event`, or `None`
+/// if the log cannot say within `budget`.
+pub fn changes_since(root: &Path, event: u64, budget: std::time::Duration) -> Option<Vec<Change>> {
+    #[cfg(target_os = "macos")]
+    return macos_changes::changes_since(root, event, budget);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (root, event, budget);
+        None
     }
 }
 

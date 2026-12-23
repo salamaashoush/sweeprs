@@ -57,7 +57,8 @@ impl CleanupRule for GenericCacheDirsRule {
 fn unknown_in(root: &Path, known: &[PathBuf]) -> Vec<PathBuf> {
     walker::subdirs(root)
         .into_iter()
-        .filter(|path| !known.contains(path))
+        // This program's own cache is what makes the next scan quick.
+        .filter(|path| !known.contains(path) && !path.ends_with("sweeprs"))
         .flat_map(|path| {
             if known.iter().any(|k| k.starts_with(&path)) {
                 unknown_in(&path, known)

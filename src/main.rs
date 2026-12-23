@@ -315,6 +315,7 @@ fn main() -> Result<()> {
                     .collect()
             };
 
+            let seen_at = std::time::SystemTime::now();
             let mut result = match (&session, categories) {
                 (Some(id), _) => {
                     let entries = rules::agent_leftovers::session_leftovers(id);
@@ -360,6 +361,7 @@ fn main() -> Result<()> {
                 skip_confirm: yes,
                 max_safety,
                 action,
+                seen_at: result.scanned_at.unwrap_or(seen_at),
                 config: config.clone(),
             };
             cleaner::clean(&result.entries, &options)?;

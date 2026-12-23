@@ -145,7 +145,7 @@ pub fn draw(f: &mut ratatui::Frame, app: &mut App, total_reclaimable: u64) {
 
     // Confirm overlay
     if app.view == View::Confirm {
-        views::confirm::render(f, f.area(), &app.selected_for_deletion);
+        views::confirm::render(f, f.area(), &app.selected_for_deletion, &app.typed);
     }
     if app.view == View::Deleting
         && let Some(job) = &app.deletion

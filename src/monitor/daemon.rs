@@ -118,6 +118,7 @@ fn run_auto_clean(config: &Config) {
         .into_iter()
         .filter(|c| config.is_category_enabled(*c))
         .collect();
+    let seen_at = std::time::SystemTime::now();
     let safe_entries: Vec<_> = crate::scanner::scan(config, Some(&categories), false)
         .entries
         .into_iter()
@@ -142,6 +143,7 @@ fn run_auto_clean(config: &Config) {
         skip_confirm: true,
         max_safety: SafetyLevel::Safe,
         action: cleaner::CleanAction::Delete,
+        seen_at,
         config: config.clone(),
     };
 
