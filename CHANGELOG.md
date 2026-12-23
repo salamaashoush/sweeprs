@@ -1,6 +1,39 @@
 # Changelog
 
 All notable changes to this project will be documented in this file.
+## [0.10.0] - 2026-12-23
+
+### Behaviour Changes
+
+- A bare `clean` never takes Danger items. They need `--all`, and typing `delete` unless `--yes` is given
+- Docker volumes, VM disks, iOS backups, Xcode archives, message attachments and ignored folders that do not look like build output are now Danger
+- Agent leftovers are part of the default clean
+- An unknown category, a bad exclude pattern or a misspelled safety level in the config is an error. It used to be ignored
+- `scan.max_depth` and `scan.follow_symlinks`, which did nothing, are gone from the config
+- An unattended clean (`--yes`, the monitor) that cannot tell which files are open deletes nothing
+
+### Features
+
+- Read cache rules from data files, the user's included
+- Remember the disk between scans and delete only what was shown
+- Tell what grew since an earlier scan
+- Tell whose everything is, and warn when one owner holds too much
+
+### Bug Fixes
+
+- Stop deleting what has no copy and find the space rules missed
+- *(windows)* Treat both spellings of a drive as one volume
+- Do not trust a directory's time right after it changed
+
+### Documentation
+
+- Describe the new safety levels, temp rules and settings
+
+### Miscellaneous Tasks
+
+- *(release)* Auto-update formula in salamaashoush/homebrew-tap
+- Check, lint, test and release on Windows
+- Check pull requests whatever branch they target
 ## [0.9.0] - 2026-11-11
 
 ### Features
