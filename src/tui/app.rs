@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::rules;
 use crate::scanner;
 use crate::scanner::ScanUpdate;
-use crate::scanner::entry::{SafetyLevel, ScanResult, ScannedEntry};
+use crate::scanner::entry::{Order, SafetyLevel, ScanResult, ScannedEntry};
 use crate::tui::deletion::DeletionJob;
 use crate::tui::explore::Explorer;
 use crate::tui::tree::{RowRef, Tree};
@@ -27,6 +27,8 @@ pub struct App {
     pub result: ScanResult,
     pub scanning: bool,
     pub tree: Tree,
+    /// What the tree puts first.
+    pub order: Order,
     pub cursor: usize,
     pub scroll_offset: usize,
     pub selected_for_deletion: Vec<ScannedEntry>,
@@ -70,7 +72,7 @@ impl App {
         let has_cache = cached.is_some();
         let cached_at = cached.as_ref().map(|(_, at)| *at);
         let result = cached.map_or_default(|(result, _)| result);
-        let tree = Tree::from_scan_result(&result);
+        let tree = Tree::from_scan_result(&result, Order::Size);
 
         Self {
             running: true,
@@ -78,6 +80,7 @@ impl App {
             result,
             scanning: false,
             tree,
+            order: Order::Size,
             cursor: 0,
             scroll_offset: 0,
             selected_for_deletion: Vec::new(),
@@ -170,6 +173,7 @@ impl App {
                     self.result.scanned_at =
                         SystemTime::now().checked_sub(Duration::from_secs_f64(duration_secs));
                     self.result.disk_info = disk_info;
+                    scanner::remember(&mut self.result, None, None);
                     finished = true;
                 }
             }
@@ -200,7 +204,7 @@ impl App {
             .map(|row| self.tree.row_key(*row));
         let line_on_screen = self.cursor.saturating_sub(self.scroll_offset);
 
-        self.tree = Tree::from_scan_result(&self.result);
+        self.tree = Tree::from_scan_result(&self.result, self.order);
         self.tree.restore(&state);
         if self.search_active {
             self.tree.apply_search_filter(&self.search_query);
@@ -405,6 +409,13 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.start_scan();
+            }
+            KeyCode::Char('s') => {
+                self.order = match self.order {
+                    Order::Size => Order::Growth,
+                    Order::Growth => Order::Size,
+                };
+                self.rebuild_tree();
             }
             KeyCode::Char('g') => {
                 self.cursor = 0;
@@ -751,6 +762,7 @@ mod tests {
             safety: crate::scanner::entry::SafetyLevel::Safe,
             description: description.to_owned(),
             item_count: None,
+            growth: None,
         }
     }
 

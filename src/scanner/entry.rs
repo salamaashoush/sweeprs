@@ -208,6 +208,10 @@ pub struct ScannedEntry {
     pub safety: SafetyLevel,
     pub description: String,
     pub item_count: Option<usize>,
+    /// Bytes it grew by since the moment the scan is compared with; negative
+    /// when it shrank. `None` when nothing is known of it from then.
+    #[serde(default)]
+    pub growth: Option<i64>,
 }
 
 impl ScannedEntry {
@@ -225,6 +229,7 @@ impl ScannedEntry {
             safety,
             description: description.into(),
             item_count: None,
+            growth: None,
         }
     }
 
@@ -251,10 +256,43 @@ impl ScannedEntry {
         (size >= min_size).then(|| Self::new(path, size, category, safety, description))
     }
 
+    /// Growth worth a mention next to sizes in gigabytes.
+    pub fn grew_noticeably(&self) -> bool {
+        self.growth.is_some_and(|g| g >= Self::NOTICEABLE)
+    }
+
+    pub const NOTICEABLE: i64 = 10 * 1_048_576;
+
     pub fn with_count(mut self, count: usize) -> Self {
         self.item_count = Some(count);
         self
     }
+}
+
+/// What a listing puts first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Order {
+    #[default]
+    Size,
+    Growth,
+}
+
+impl Order {
+    /// The figure to sort by, largest first.
+    pub fn weight(self, size: u64, growth: Option<i64>) -> i64 {
+        match self {
+            Self::Size => i64::try_from(size).unwrap_or(i64::MAX),
+            Self::Growth => growth.unwrap_or(0),
+        }
+    }
+}
+
+/// The earlier moment a scan is compared with.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Comparison {
+    pub at: SystemTime,
+    /// The first scan there was, later than the moment asked for.
+    pub is_first_scan: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -266,6 +304,17 @@ pub struct ScanResult {
     /// When the scan began: what changed later is not what it found.
     #[serde(default)]
     pub scanned_at: Option<SystemTime>,
+    /// What `growth` is measured from.
+    #[serde(default)]
+    pub compared_with: Option<Comparison>,
+}
+
+impl ScanResult {
+    /// Leave only what grew, for a listing that asks about that.
+    pub fn keep_grown(&mut self) {
+        self.entries.retain(ScannedEntry::grew_noticeably);
+        self.total_size = self.entries.iter().map(|e| e.size).sum();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

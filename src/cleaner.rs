@@ -16,7 +16,7 @@ use crate::in_use;
 use crate::journal;
 use crate::output;
 use crate::rules::simulator;
-use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
+use crate::scanner::entry::{Category, Order, SafetyLevel, ScannedEntry};
 use crate::util;
 use crate::virtual_entry;
 
@@ -62,7 +62,7 @@ pub fn clean(entries: &[ScannedEntry], options: &CleanOptions) -> Result<()> {
         return Ok(());
     }
 
-    let category_groups = output::group_by_category(filtered.iter().copied());
+    let category_groups = output::group_by_category(filtered.iter().copied(), Order::Size);
     let total_size: u64 = filtered.iter().map(|e| e.size).sum();
     print_clean_summary(&category_groups, &filtered, entries, options);
 
@@ -913,6 +913,7 @@ mod tests {
             safety,
             description: String::new(),
             item_count: None,
+            growth: None,
         }
     }
 

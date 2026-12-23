@@ -18,6 +18,8 @@ pub fn render(f: &mut Frame, area: Rect) {
         Span::styled(" delete  ", Style::default().fg(theme::DIM)),
         Span::styled("r", Style::default().fg(theme::ACCENT)),
         Span::styled(" rescan  ", Style::default().fg(theme::DIM)),
+        Span::styled("s", Style::default().fg(theme::ACCENT)),
+        Span::styled(" sort by size/growth  ", Style::default().fg(theme::DIM)),
         Span::styled("e", Style::default().fg(theme::ACCENT)),
         Span::styled(" explore  ", Style::default().fg(theme::DIM)),
         Span::styled("o", Style::default().fg(theme::ACCENT)),

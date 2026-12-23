@@ -26,3 +26,12 @@ pub fn safety_color(safety: crate::scanner::entry::SafetyLevel) -> Color {
         SafetyLevel::Error => ERROR_COLOR,
     }
 }
+
+/// Growing is the bad news here.
+pub fn growth_color(growth: Option<i64>) -> Color {
+    if growth.is_some_and(|g| g > 0) {
+        RED
+    } else {
+        GREEN
+    }
+}

@@ -91,6 +91,7 @@ impl CleanupRule for TaggedCachesRule {
                     // somebody runs the finished program from.
                     safety: SafetyLevel::Caution,
                     item_count: Some(count),
+                    growth: None,
                 })
             })
             .collect()

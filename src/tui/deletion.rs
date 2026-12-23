@@ -264,6 +264,7 @@ mod tests {
             safety: SafetyLevel::Safe,
             description: String::new(),
             item_count: None,
+            growth: None,
         }
     }
 

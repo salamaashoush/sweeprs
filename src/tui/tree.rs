@@ -4,7 +4,7 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 use rustc_hash::FxHashSet;
 
-use crate::scanner::entry::{Category, SafetyLevel, ScanResult, ScannedEntry};
+use crate::scanner::entry::{Category, Order, SafetyLevel, ScanResult, ScannedEntry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckState {
@@ -19,6 +19,7 @@ pub struct CategoryNode {
     pub expanded: bool,
     pub hidden: bool,
     pub total_size: u64,
+    pub growth: Option<i64>,
     pub entry_count: usize,
 }
 
@@ -28,6 +29,7 @@ pub struct GroupNode {
     pub expanded: bool,
     pub hidden: bool,
     pub total_size: u64,
+    pub growth: Option<i64>,
     pub safety: SafetyLevel,
 }
 
@@ -37,6 +39,7 @@ pub struct EntryNode {
     pub safety: SafetyLevel,
     pub description: String,
     pub item_count: Option<usize>,
+    pub growth: Option<i64>,
     pub checked: bool,
     /// Pre-lowercased "path + description" for fast search filtering.
     search_text: String,
@@ -97,8 +100,13 @@ impl RowKey {
     }
 }
 
+/// The sum of what is known; `None` when nothing is.
+fn total_growth(parts: impl Iterator<Item = Option<i64>>) -> Option<i64> {
+    parts.flatten().reduce(|a, b| a + b)
+}
+
 impl Tree {
-    pub fn from_scan_result(result: &ScanResult) -> Self {
+    pub fn from_scan_result(result: &ScanResult, order: Order) -> Self {
         let mut by_category: IndexMap<Category, Vec<&ScannedEntry>> = IndexMap::new();
         for entry in &result.entries {
             by_category.entry(entry.category).or_default().push(entry);
@@ -150,14 +158,17 @@ impl Tree {
                                     safety: e.safety,
                                     description: e.description.clone(),
                                     item_count: e.item_count,
+                                    growth: e.growth,
                                     checked: false,
                                     search_text,
                                 }
                             })
                             .collect();
-                        entry_nodes.sort_by_key(|e| std::cmp::Reverse(e.size));
+                        entry_nodes
+                            .sort_by_key(|e| std::cmp::Reverse(order.weight(e.size, e.growth)));
 
                         GroupNode {
+                            growth: total_growth(entry_nodes.iter().map(|e| e.growth)),
                             name: name.to_string(),
                             entries: entry_nodes,
                             expanded: false,
@@ -168,10 +179,11 @@ impl Tree {
                     })
                     .collect();
 
-                groups.sort_by_key(|g| std::cmp::Reverse(g.total_size));
+                groups.sort_by_key(|g| std::cmp::Reverse(order.weight(g.total_size, g.growth)));
 
                 CategoryNode {
                     category,
+                    growth: total_growth(groups.iter().map(|g| g.growth)),
                     groups,
                     expanded: true,
                     hidden: false,
@@ -181,7 +193,7 @@ impl Tree {
             })
             .collect();
 
-        categories.sort_by_key(|c| std::cmp::Reverse(c.total_size));
+        categories.sort_by_key(|c| std::cmp::Reverse(order.weight(c.total_size, c.growth)));
 
         Self {
             categories,
@@ -465,12 +477,22 @@ impl Tree {
                             safety: entry.safety,
                             description: entry.description.clone(),
                             item_count: entry.item_count,
+                            growth: entry.growth,
                         });
                     }
                 }
             }
         }
         result
+    }
+
+    /// Whether any entry has a change worth a column.
+    pub fn has_growth(&self) -> bool {
+        self.categories
+            .iter()
+            .flat_map(|c| &c.groups)
+            .flat_map(|g| &g.entries)
+            .any(|e| !crate::output::growth_label(e.growth).is_empty())
     }
 
     pub fn selection_summary(&mut self) -> (usize, u64) {
@@ -567,7 +589,36 @@ mod tests {
             safety,
             description: "Agent worktrees".to_owned(),
             item_count: None,
+            growth: None,
         }
+    }
+
+    #[test]
+    fn by_growth_what_grew_most_comes_first_at_every_level() {
+        let grown = |path: &str, what: &str, size: u64, growth: i64| ScannedEntry {
+            size,
+            growth: Some(growth),
+            description: what.to_owned(),
+            ..entry(path, SafetyLevel::Safe)
+        };
+        let result = ScanResult {
+            entries: vec![
+                grown("/a/big", "big and still", 900, 0),
+                grown("/a/new", "small and new", 100, 100),
+                grown("/a/newer", "small and new", 50, 50),
+            ],
+            ..ScanResult::default()
+        };
+        let first = |order| {
+            let tree = Tree::from_scan_result(&result, order);
+            let group = &tree.categories[0].groups[0];
+            (group.name.clone(), group.growth)
+        };
+        assert_eq!(first(Order::Size), ("big and still".to_owned(), Some(0)));
+        assert_eq!(
+            first(Order::Growth),
+            ("small and new".to_owned(), Some(150))
+        );
     }
 
     #[test]
@@ -576,13 +627,17 @@ mod tests {
         wanted.description = "Rust target/".to_owned();
         let mut other = entry("/home/me/b/data", SafetyLevel::Safe);
         other.description = "Something else".to_owned();
-        let mut tree = Tree::from_scan_result(&ScanResult {
-            entries: vec![wanted, other],
-            total_size: 20,
-            disk_info: None,
-            scan_duration_secs: None,
-            scanned_at: None,
-        });
+        let mut tree = Tree::from_scan_result(
+            &ScanResult {
+                entries: vec![wanted, other],
+                total_size: 20,
+                disk_info: None,
+                scan_duration_secs: None,
+                scanned_at: None,
+                compared_with: None,
+            },
+            Order::Size,
+        );
         tree.apply_search_filter("rust");
         tree.toggle(RowRef::Category(0));
         assert_eq!(tree.selected_entries().len(), 1);
@@ -605,8 +660,9 @@ mod tests {
             disk_info: None,
             scan_duration_secs: None,
             scanned_at: None,
+            compared_with: None,
         };
-        let mut tree = Tree::from_scan_result(&result);
+        let mut tree = Tree::from_scan_result(&result, Order::Size);
 
         tree.toggle(RowRef::Category(0));
         let selected = tree.selected_entries();
@@ -633,6 +689,7 @@ mod tests {
             disk_info: None,
             scan_duration_secs: None,
             scanned_at: None,
+            compared_with: None,
         }
     }
 
@@ -644,6 +701,7 @@ mod tests {
             safety: SafetyLevel::Safe,
             description: description.to_owned(),
             item_count: None,
+            growth: None,
         }
     }
 
@@ -654,7 +712,7 @@ mod tests {
             cache("/home/me/.cache/pip", "pip cache", 20),
             entry("/home/me/.cursor/worktrees/app/wip", SafetyLevel::Danger),
         ]);
-        let mut tree = Tree::from_scan_result(&before);
+        let mut tree = Tree::from_scan_result(&before, Order::Size);
         let npm = tree.find_row(&RowKey::Group(Category::PackageCache, "npm cache".into()));
         let row = tree.visible_rows()[npm.expect("npm row")];
         tree.toggle(row);
@@ -677,7 +735,7 @@ mod tests {
             cache("/home/me/.cache/pip", "pip cache", 20),
             entry("/home/me/.cursor/worktrees/app/wip", SafetyLevel::Danger),
         ]);
-        let mut rebuilt = Tree::from_scan_result(&after);
+        let mut rebuilt = Tree::from_scan_result(&after, Order::Size);
         rebuilt.restore(&state);
 
         let selected: Vec<PathBuf> = rebuilt
@@ -704,11 +762,10 @@ mod tests {
 
     #[test]
     fn a_row_that_disappears_is_found_through_its_parent() {
-        let mut tree = Tree::from_scan_result(&result(vec![cache(
-            "/home/me/.npm/_cacache",
-            "npm cache",
-            30,
-        )]));
+        let mut tree = Tree::from_scan_result(
+            &result(vec![cache("/home/me/.npm/_cacache", "npm cache", 30)]),
+            Order::Size,
+        );
         let gone = RowKey::Entry(
             Category::PackageCache,
             "npm cache".into(),
