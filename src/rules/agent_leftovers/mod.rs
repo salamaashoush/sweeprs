@@ -170,7 +170,6 @@ fn leftovers(
         }
     }
 
-    let uid = nix::unistd::getuid().as_raw();
     let quiet_since = UNIX_EPOCH + Duration::from_secs(now.saturating_sub(quiet_for.as_secs()));
     let mut found: Vec<ScannedEntry> = claims
         .into_par_iter()
@@ -186,7 +185,7 @@ fn leftovers(
             if born + CLOCK_SLACK_SECS < claim.first_at {
                 return None;
             }
-            let size = contents::removable_size(&path, Some(quiet_since), uid)?;
+            let size = contents::removable_size(&path, quiet_since)?;
             let when = chrono::DateTime::from_timestamp(i64::try_from(claim.first_at).ok()?, 0)?
                 .with_timezone(&chrono::Local)
                 .format("%Y-%m-%d");
@@ -199,14 +198,13 @@ fn leftovers(
                 [one] => who(one),
                 [first, rest @ ..] => format!("{} and {} more", who(first), rest.len()),
             };
-            Some(ScannedEntry {
+            Some(ScannedEntry::new(
                 path,
                 size,
-                category: Category::AgentLeftovers,
-                safety: SafetyLevel::Caution,
-                description: format!("Left by {who} ({when})"),
-                item_count: None,
-            })
+                Category::AgentLeftovers,
+                SafetyLevel::Caution,
+                format!("Left by {who} ({when})"),
+            ))
         })
         .collect();
     found.sort_by_key(|e| std::cmp::Reverse(e.size));

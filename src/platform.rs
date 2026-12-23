@@ -7,25 +7,39 @@ use crate::scanner::entry::{DiskInfo, VolumeInfo};
 #[cfg(target_os = "macos")]
 use crate::scanner::walker;
 
-/// Lightweight disk usage query for the monitor daemon.
-///
-/// Takes a pre-existing `&Disks` reference (caller owns it, refreshes it each cycle)
-/// and returns `(usage_percent, available_bytes)` for the root volume.
-/// No CLI commands are spawned -- avoids triggering `CLI_CACHE` or `get_purgeable_bytes`.
-pub fn get_disk_usage(disks: &Disks) -> Option<(f64, u64)> {
-    let root = disks
-        .iter()
-        .find(|d| d.mount_point() == std::path::Path::new("/"))?;
-
-    let total = root.total_space();
-    let available = root.available_space();
-    let used = total.saturating_sub(available);
-    let pct = if total > 0 {
-        (used as f64 / total as f64) * 100.0
+/// Total and available bytes, and how full that makes the disk.
+fn usage(disk: &sysinfo::Disk) -> (u64, u64, f64) {
+    let total = disk.total_space();
+    let available = disk.available_space();
+    let percent = if total > 0 {
+        total.saturating_sub(available) as f64 / total as f64 * 100.0
     } else {
         0.0
     };
-    Some((pct, available))
+    (total, available, percent)
+}
+
+/// The disk a clean makes room on: the one holding the home directory.
+///
+/// macOS splits one disk into a system volume at `/` and the user's data, which
+/// share their free space; `/` is the one people know.
+fn main_disk(disks: &Disks) -> Option<&sysinfo::Disk> {
+    let home = if cfg!(target_os = "macos") {
+        "/".into()
+    } else {
+        dirs::home_dir().unwrap_or_else(|| "/".into())
+    };
+    disks
+        .iter()
+        .filter(|d| home.starts_with(d.mount_point()))
+        .max_by_key(|d| d.mount_point().components().count())
+}
+
+/// Lightweight disk usage query for the monitor daemon: percent used and
+/// available bytes. Runs no commands.
+pub fn get_disk_usage(disks: &Disks) -> Option<(f64, u64)> {
+    let (_, available, percent) = usage(main_disk(disks)?);
+    Some((percent, available))
 }
 
 /// Get disk info with all the expensive supplementary data (iCloud, system/app size, etc.)
@@ -41,116 +55,60 @@ pub fn get_disk_info_fast() -> Result<DiskInfo> {
     get_disk_info_inner(false)
 }
 
-#[cfg(target_os = "macos")]
 fn get_disk_info_inner(full: bool) -> Result<DiskInfo> {
     let disks = Disks::new_with_refreshed_list();
+    let disk = main_disk(&disks).ok_or_else(|| anyhow!("Could not find the main disk"))?;
+    let (total_bytes, available_bytes, usage_percent) = usage(disk);
+    let mount_point = disk.mount_point();
 
-    let root_disk = disks
-        .iter()
-        .find(|d| d.mount_point() == std::path::Path::new("/"))
-        .ok_or_else(|| anyhow!("Could not find root disk"))?;
-
-    let total = root_disk.total_space();
-    let available = root_disk.available_space();
-    let used = total.saturating_sub(available);
-    let usage_percent = if total > 0 {
-        (used as f64 / total as f64) * 100.0
-    } else {
-        0.0
-    };
-
-    // The two walks and the two prefetched commands do not depend on each
-    // other; run one after another they cost their sum.
-    let (
-        purgeable_bytes,
-        snapshot_bytes,
-        icloud_local_bytes,
-        system_app_bytes,
-        tm_reclaimable_bytes,
-    ) = std::thread::scope(|s| {
-        let icloud = full.then(|| s.spawn(get_icloud_local_bytes));
-        let apps = full.then(|| s.spawn(get_system_app_bytes));
-        let purgeable = s.spawn(|| get_purgeable_bytes(available));
-        let snapshots = s.spawn(parse_snapshot_bytes);
-        let tm = if full {
-            get_tm_reclaimable_bytes()
-        } else {
-            None
-        };
-        let joined = |handle: Option<std::thread::ScopedJoinHandle<'_, Option<u64>>>| {
-            handle.and_then(|h| h.join().ok().flatten())
-        };
-        (
-            purgeable.join().ok().flatten(),
-            snapshots.join().unwrap_or(0),
-            joined(icloud),
-            joined(apps),
-            tm,
-        )
-    });
-    let other_volumes = if full {
-        get_other_volumes_from(&disks)
-    } else {
-        Vec::new()
-    };
-
-    Ok(DiskInfo {
-        name: root_disk.name().to_string_lossy().into_owned(),
-        mount_point: "/".to_owned(),
-        total_bytes: total,
-        available_bytes: available,
-        used_bytes: used,
-        usage_percent,
-        purgeable_bytes,
-        snapshot_bytes,
-        icloud_local_bytes,
-        system_app_bytes,
-        other_volumes,
-        tm_reclaimable_bytes,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn get_disk_info_inner(full: bool) -> Result<DiskInfo> {
-    let disks = Disks::new_with_refreshed_list();
-
-    let root_disk = disks
-        .iter()
-        .find(|d| d.mount_point() == std::path::Path::new("/"))
-        .ok_or_else(|| anyhow!("Could not find root disk"))?;
-
-    let total = root_disk.total_space();
-    let available = root_disk.available_space();
-    let used = total.saturating_sub(available);
-    let usage_percent = if total > 0 {
-        (used as f64 / total as f64) * 100.0
-    } else {
-        0.0
-    };
-
-    let other_volumes = if full {
-        get_other_volumes_from(&disks)
-    } else {
-        Vec::new()
-    };
-
-    Ok(DiskInfo {
-        name: root_disk.name().to_string_lossy().into_owned(),
-        mount_point: "/".to_owned(),
-        total_bytes: total,
-        available_bytes: available,
-        used_bytes: used,
+    let info = DiskInfo {
+        name: disk.name().to_string_lossy().into_owned(),
+        mount_point: mount_point.to_string_lossy().into_owned(),
+        total_bytes,
+        available_bytes,
+        used_bytes: total_bytes.saturating_sub(available_bytes),
         usage_percent,
         purgeable_bytes: None,
         snapshot_bytes: 0,
         icloud_local_bytes: None,
         system_app_bytes: None,
-        other_volumes,
+        other_volumes: if full {
+            get_other_volumes_from(&disks, mount_point)
+        } else {
+            Vec::new()
+        },
         tm_reclaimable_bytes: None,
-    })
+    };
+    #[cfg(target_os = "macos")]
+    let info = with_macos_details(info, full);
+    Ok(info)
 }
 
 // --- macOS-specific helpers ---
+
+/// The parts of the summary only macOS has.
+///
+/// The two walks and the prefetched commands do not depend on each other; run
+/// one after another they cost their sum.
+#[cfg(target_os = "macos")]
+fn with_macos_details(mut info: DiskInfo, full: bool) -> DiskInfo {
+    let available = info.available_bytes;
+    std::thread::scope(|s| {
+        let icloud = full.then(|| s.spawn(get_icloud_local_bytes));
+        let apps = full.then(|| s.spawn(get_system_app_bytes));
+        let purgeable = s.spawn(move || get_purgeable_bytes(available));
+        let snapshots = s.spawn(parse_snapshot_bytes);
+        let joined = |handle: Option<std::thread::ScopedJoinHandle<'_, Option<u64>>>| {
+            handle.and_then(|h| h.join().ok().flatten())
+        };
+        info.tm_reclaimable_bytes = full.then(get_tm_reclaimable_bytes).flatten();
+        info.purgeable_bytes = joined(Some(purgeable));
+        info.snapshot_bytes = snapshots.join().unwrap_or(0);
+        info.icloud_local_bytes = joined(icloud);
+        info.system_app_bytes = joined(apps);
+    });
+    info
+}
 
 #[cfg(target_os = "macos")]
 fn get_purgeable_bytes(available_bytes: u64) -> Option<u64> {
@@ -272,7 +230,7 @@ pub fn get_tm_reclaimable_bytes() -> Option<u64> {
     let snapshots: Vec<&str> = result
         .stdout
         .lines()
-        .filter(|l| l.contains("com.apple."))
+        .filter(|l| l.contains("com.apple.TimeMachine."))
         .collect();
 
     if snapshots.len() <= 1 {
@@ -290,10 +248,16 @@ pub fn get_tm_reclaimable_bytes() -> Option<u64> {
 
 // --- Volume listing (cross-platform with platform-specific filters) ---
 
-fn get_other_volumes_from(disks: &Disks) -> Vec<VolumeInfo> {
+fn get_other_volumes_from(disks: &Disks, main: &std::path::Path) -> Vec<VolumeInfo> {
+    // One disk can be mounted in several places; bind mounts do so routinely.
+    let mut seen: rustc_hash::FxHashSet<std::ffi::OsString> = disks
+        .iter()
+        .filter(|d| d.mount_point() == main)
+        .map(|d| d.name().to_owned())
+        .collect();
     disks
         .iter()
-        .filter(|d| d.mount_point() != std::path::Path::new("/"))
+        .filter(|d| d.mount_point() != main)
         .filter(|d| {
             let mp = d.mount_point().to_string_lossy();
             if cfg!(target_os = "macos") {
@@ -311,21 +275,16 @@ fn get_other_volumes_from(disks: &Disks) -> Vec<VolumeInfo> {
                     && d.total_space() > 0
             }
         })
+        .filter(|d| cfg!(target_os = "macos") || seen.insert(d.name().to_owned()))
         .map(|d| {
-            let total = d.total_space();
-            let available = d.available_space();
-            let used = total.saturating_sub(available);
+            let (total_bytes, available_bytes, usage_percent) = usage(d);
             VolumeInfo {
                 name: d.name().to_string_lossy().into_owned(),
                 mount_point: d.mount_point().to_string_lossy().into_owned(),
-                total_bytes: total,
-                available_bytes: available,
-                used_bytes: used,
-                usage_percent: if total > 0 {
-                    (used as f64 / total as f64) * 100.0
-                } else {
-                    0.0
-                },
+                total_bytes,
+                available_bytes,
+                used_bytes: total_bytes.saturating_sub(available_bytes),
+                usage_percent,
             }
         })
         .collect()
@@ -412,7 +371,7 @@ mod app_bundles {
             if let Some(parent) = cache.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(cache, json);
+            let _ = crate::util::write_atomic(cache, json.as_bytes());
         }
         current.values().map(|m| m.size).sum()
     }

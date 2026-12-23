@@ -26,7 +26,12 @@ struct Record<'a> {
     restore: Option<String>,
 }
 
+/// Where the record is kept. Tests clean things too, and theirs must not end
+/// up in the user's history.
 pub fn path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     Some(dirs::data_dir()?.join("sweeprs").join("clean-log.jsonl"))
 }
 

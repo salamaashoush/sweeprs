@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use crate::config::Config;
 use crate::rules::CleanupRule;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
-use crate::scanner::project_index::PROJECT_INDEX;
+use crate::scanner::project_index;
 
 const MAX_DEPTH: usize = 4;
 
@@ -39,7 +39,7 @@ impl CleanupRule for EmptyDirsRule {
     }
 
     fn scan(&self, _config: &Config) -> Vec<ScannedEntry> {
-        PROJECT_INDEX
+        project_index::current()
             .git_roots()
             .par_iter()
             .filter_map(|root| {

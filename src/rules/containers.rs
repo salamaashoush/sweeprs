@@ -4,8 +4,10 @@ use crate::config::Config;
 use crate::rules::CleanupRule;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
 use crate::scanner::walker;
+use crate::sys::Kind;
 
-/// Scan for Podman, Lima, and Colima container runtime data.
+/// Podman, Lima and Colima data. A VM disk or container store holds every
+/// volume created in it, so only their download caches are less than Danger.
 pub struct PodmanRule;
 pub struct LimaRule;
 pub struct ColimaRule;
@@ -26,33 +28,23 @@ impl CleanupRule for PodmanRule {
         // Podman stores container data in ~/.local/share/containers
         let containers_dir = home.join(".local/share/containers");
         if containers_dir.exists() {
-            let size = walker::dir_size(&containers_dir);
-            if size > 0 {
-                entries.push(ScannedEntry {
-                    path: containers_dir,
-                    size,
-                    category: Category::Docker,
-                    safety: SafetyLevel::Caution,
-                    description: "Podman container data".to_owned(),
-                    item_count: None,
-                });
-            }
+            entries.extend(ScannedEntry::measured(
+                containers_dir,
+                Category::Docker,
+                SafetyLevel::Danger,
+                "Podman container data",
+            ));
         }
 
         // Podman cache
         let cache_dir = home.join(".cache/containers");
         if cache_dir.exists() {
-            let size = walker::dir_size(&cache_dir);
-            if size > 0 {
-                entries.push(ScannedEntry {
-                    path: cache_dir,
-                    size,
-                    category: Category::Docker,
-                    safety: SafetyLevel::Safe,
-                    description: "Podman cache".to_owned(),
-                    item_count: None,
-                });
-            }
+            entries.extend(ScannedEntry::measured(
+                cache_dir,
+                Category::Docker,
+                SafetyLevel::Safe,
+                "Podman cache",
+            ));
         }
 
         entries
@@ -101,16 +93,14 @@ impl CleanupRule for LimaRule {
                 if name_str == "colima" && colima_migrated {
                     let diffdisk = path.join("diffdisk");
                     if diffdisk.exists() {
-                        let dd_size = file_size(&diffdisk);
+                        let dd_size = walker::file_size(&diffdisk);
                         if dd_size > 0 {
-                            entries.push(ScannedEntry {
-                                path: diffdisk,
-                                size: dd_size,
-                                category: Category::Docker,
-                                safety: SafetyLevel::Safe,
-                                description: "Orphaned Colima diffdisk (old location, Colima migrated to ~/.colima)".to_owned(),
-                                item_count: None,
-                            });
+                            entries.push(ScannedEntry::new(diffdisk,
+dd_size,
+Category::Docker,
+SafetyLevel::Danger,
+"Orphaned Colima diffdisk (old location, Colima migrated to ~/.colima)",
+));
                         }
                     }
 
@@ -118,15 +108,13 @@ impl CleanupRule for LimaRule {
                     // Use shallow size to avoid walking into huge dirs
                     let rest_size = shallow_dir_size(&path, &["diffdisk"]);
                     if rest_size > 0 {
-                        entries.push(ScannedEntry {
+                        entries.push(ScannedEntry::new(
                             path,
-                            size: rest_size,
-                            category: Category::Docker,
-                            safety: SafetyLevel::Caution,
-                            description: "Orphaned Colima VM dir (old ~/.lima/colima location)"
-                                .to_owned(),
-                            item_count: None,
-                        });
+                            rest_size,
+                            Category::Docker,
+                            SafetyLevel::Danger,
+                            "Orphaned Colima VM dir (old ~/.lima/colima location)",
+                        ));
                     }
                     continue;
                 }
@@ -135,14 +123,13 @@ impl CleanupRule for LimaRule {
                 // (avoids expensive recursive walk of VM internals)
                 let size = vm_instance_size(&path);
                 if size > 0 {
-                    entries.push(ScannedEntry {
+                    entries.push(ScannedEntry::new(
                         path,
                         size,
-                        category: Category::Docker,
-                        safety: SafetyLevel::Caution,
-                        description: format!("Lima VM: {name_str}"),
-                        item_count: None,
-                    });
+                        Category::Docker,
+                        SafetyLevel::Danger,
+                        format!("Lima VM: {name_str}"),
+                    ));
                 }
             }
         }
@@ -182,34 +169,6 @@ impl CleanupRule for ColimaRule {
             Self::scan_disks(&lima_dir, &mut entries);
         }
 
-        // Report top-level Colima dirs/files outside _lima
-        // (profiles, _store, _templates, ssh_config, etc.)
-        if let Ok(read_dir) = std::fs::read_dir(&colima_dir) {
-            for entry in read_dir.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy().to_string();
-                if name_str == "_lima" {
-                    continue;
-                }
-                let path = entry.path();
-                let size = if path.is_dir() {
-                    walker::dir_size(&path)
-                } else {
-                    file_size(&path)
-                };
-                if size > 0 {
-                    entries.push(ScannedEntry {
-                        path,
-                        size,
-                        category: Category::Docker,
-                        safety: SafetyLevel::Caution,
-                        description: format!("Colima: {name_str}"),
-                        item_count: None,
-                    });
-                }
-            }
-        }
-
         entries
     }
 }
@@ -237,14 +196,13 @@ impl ColimaRule {
 
             let size = vm_instance_size(&path);
             if size > 0 {
-                entries.push(ScannedEntry {
+                entries.push(ScannedEntry::new(
                     path,
                     size,
-                    category: Category::Docker,
-                    safety: SafetyLevel::Caution,
-                    description: format!("Colima VM: {name_str}"),
-                    item_count: None,
-                });
+                    Category::Docker,
+                    SafetyLevel::Danger,
+                    format!("Colima VM: {name_str}"),
+                ));
             }
         }
     }
@@ -274,86 +232,43 @@ impl ColimaRule {
             let is_orphaned = !instance_dir.exists();
 
             // Sum all disk image files in this instance's disk dir
-            let size = disk_dir_size(&path);
+            let size = shallow_dir_size(&path, &[]);
             if size == 0 {
                 continue;
             }
 
             if is_orphaned {
-                entries.push(ScannedEntry {
+                entries.push(ScannedEntry::new(
                     path,
                     size,
-                    category: Category::Docker,
-                    safety: SafetyLevel::Safe,
-                    description: format!(
-                        "Orphaned Colima disk: {name_str} (instance deleted, disk remains)"
-                    ),
-                    item_count: None,
-                });
+                    Category::Docker,
+                    // `colima delete` keeps this on purpose: the next
+                    // `colima start` picks its images and volumes up again.
+                    SafetyLevel::Danger,
+                    format!("Colima disk without a VM: {name_str} (its images and volumes)"),
+                ));
             } else {
-                entries.push(ScannedEntry {
+                entries.push(ScannedEntry::new(
                     path,
                     size,
-                    category: Category::Docker,
-                    safety: SafetyLevel::Caution,
-                    description: format!("Colima disk: {name_str}"),
-                    item_count: None,
-                });
+                    Category::Docker,
+                    SafetyLevel::Danger,
+                    format!("Colima disk: {name_str}"),
+                ));
             }
         }
     }
 }
 
-/// Get actual disk usage of a single file (handles sparse files correctly).
-/// Uses block count * 512 to report real SSD usage, not logical file size.
-/// This matters for VM disk images which are commonly sparse (e.g. a 60 GiB
-/// datadisk may only use 18 GiB on disk).
-fn file_size(path: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    path.metadata().map_or(0, |m| m.blocks() * 512)
-}
-
-/// Sum actual disk usage of direct children in a directory, excluding named files.
-/// Only stats immediate entries -- never recurses. Fast for dirs with
-/// large files like disk images. Uses block-based sizing for sparse files.
+/// Disk use of the files directly in a directory, except those named. A VM's
+/// weight is in its few disk images, not in a tree.
 fn shallow_dir_size(dir: &Path, exclude: &[&str]) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in read_dir.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if exclude.contains(&name_str.as_ref()) {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata()
-            && meta.is_file()
-        {
-            total += meta.blocks() * 512;
-        }
-    }
-    total
-}
-
-/// Sum actual disk usage of disk image files in a Colima `_disks/<instance>/` directory.
-/// Handles both old format (diffdisk/basedisk) and new format (datadisk).
-/// Uses block-based sizing for sparse files.
-fn disk_dir_size(dir: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in read_dir.flatten() {
-        if let Ok(meta) = entry.metadata()
-            && meta.is_file()
-        {
-            total += meta.blocks() * 512;
-        }
-    }
-    total
+    crate::sys::read_dir(dir)
+        .unwrap_or_default()
+        .iter()
+        .filter(|e| e.stat.kind == Kind::File && !exclude.iter().any(|x| e.name == *x))
+        .map(|e| e.stat.allocated)
+        .sum()
 }
 
 /// Estimate VM instance size by summing known large files.
@@ -371,7 +286,7 @@ fn vm_instance_size(instance_dir: &Path) -> u64 {
     for name in &known_files {
         let p = instance_dir.join(name);
         if p.exists() {
-            total += file_size(&p);
+            total += walker::file_size(&p);
         }
     }
     // If none of the known files exist, fall back to shallow scan

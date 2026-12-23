@@ -151,23 +151,59 @@ pub struct ScannedEntry {
     pub item_count: Option<usize>,
 }
 
+impl ScannedEntry {
+    pub fn new(
+        path: PathBuf,
+        size: u64,
+        category: Category,
+        safety: SafetyLevel,
+        description: impl Into<String>,
+    ) -> Self {
+        Self {
+            path,
+            size,
+            category,
+            safety,
+            description: description.into(),
+            item_count: None,
+        }
+    }
+
+    /// An entry for what is at `path`, sized now; `None` if deleting it would
+    /// free nothing.
+    pub fn measured(
+        path: PathBuf,
+        category: Category,
+        safety: SafetyLevel,
+        description: impl Into<String>,
+    ) -> Option<Self> {
+        Self::at_least(1, path, category, safety, description)
+    }
+
+    /// As `measured`, and `None` below `min_size` bytes.
+    pub fn at_least(
+        min_size: u64,
+        path: PathBuf,
+        category: Category,
+        safety: SafetyLevel,
+        description: impl Into<String>,
+    ) -> Option<Self> {
+        let size = super::walker::dir_size(&path);
+        (size >= min_size).then(|| Self::new(path, size, category, safety, description))
+    }
+
+    pub fn with_count(mut self, count: usize) -> Self {
+        self.item_count = Some(count);
+        self
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanResult {
     pub entries: Vec<ScannedEntry>,
     pub total_size: u64,
     pub disk_info: Option<DiskInfo>,
     pub scan_duration_secs: Option<f64>,
-}
-
-impl ScanResult {
-    #[allow(dead_code)]
-    pub fn merge(&mut self, other: Self) {
-        self.total_size += other.total_size;
-        self.entries.extend(other.entries);
-        if self.disk_info.is_none() {
-            self.disk_info = other.disk_info;
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

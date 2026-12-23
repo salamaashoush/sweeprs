@@ -1,6 +1,7 @@
 # sweeprs configuration
 # Location: ~/Library/Application Support/sweeprs/config.toml (macOS)
 #           ~/.config/sweeprs/config.toml (Linux)
+#           %APPDATA%\sweeprs\config.toml (Windows)
 #
 # Generate default config: sweeprs config --init
 # Show config path:        sweeprs config --path
@@ -19,7 +20,7 @@ cli_dry_run_default = true
 output_format = "table"
 
 # Categories to clean when running `sweeprs clean --force` with no arguments.
-# All 16 cleanable categories are included by default. Remove any you want to skip.
+# Remove any you want to skip. A name that does not exist is an error.
 # Use `sweeprs categories` to list all available categories and their CLI names.
 default_clean_categories = [
     "cache",          # package manager caches (npm, pip, cargo, brew, go, maven, etc.)
@@ -32,11 +33,12 @@ default_clean_categories = [
     "system-junk",    # temp files, QuickLook, mail cache, saved app state, font cache
     "macos",          # macOS caches (wallpapers, Maps, Siri, orphaned containers)
     "stale-project",  # build/deps dirs in git repos with no commits for 60+ days
-    "docker",         # Docker images, build cache, Colima VMs and disks
+    "agent-leftovers", # old scratch and directories coding agents left in temp and cache locations
+    "docker",         # Docker images, stopped containers, build cache
     "toolchain",      # old Rust/Python/Node/Ruby/Java toolchain versions
-    "trash",          # ~/.Trash contents
+    "trash",          # Trash contents (Danger: needs --all)
     "llm",            # LLM models (Ollama, HuggingFace, LM Studio, GPT4All)
-    "mobile-backup",  # iOS backups, Xcode device support files
+    "mobile-backup",  # Xcode device support files (iOS backups are Danger: need --all)
     # "downloads",    # opt-in: old files in ~/Downloads -- uncomment to include
     # "simulator",    # opt-in: deleting a runtime costs a multi-GB re-download
     # "ai",           # opt-in: the Claude Desktop VM is re-downloaded on next use
@@ -62,14 +64,8 @@ global_excludes = []
 # archive_dir = "~/Archives/sweeprs"
 
 [scan]
-# Maximum directory depth for project scanning (build artifacts, deps, gitignored)
-max_depth = 10
-
 # Number of threads for parallel scanning. 0 = auto-detect (recommended).
 threads = 0
-
-# Follow symbolic links during scanning
-follow_symlinks = false
 
 # Project search roots (relative to ~ or absolute paths).
 # These are scanned for build artifacts, installed dependencies, and stale projects.
@@ -77,6 +73,10 @@ follow_symlinks = false
 # project_roots = ["Workspace", "Projects"]
 
 [categories]
+# A temp file or agent scratch directory is offered once nothing in it has
+# changed for this many hours. Build output in it needs one hour.
+temp_age_hours = 24
+
 # Files in ~/Downloads older than this many days are flagged for cleanup
 download_age_days = 30
 

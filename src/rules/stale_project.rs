@@ -5,8 +5,7 @@ use rayon::prelude::*;
 
 use crate::config::Config;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
-use crate::scanner::project_index::PROJECT_INDEX;
-use crate::scanner::walker;
+use crate::scanner::project_index;
 
 use super::CleanupRule;
 
@@ -34,7 +33,8 @@ impl CleanupRule for StaleProjectRule {
 
     fn scan(&self, config: &Config) -> Vec<ScannedEntry> {
         let stale_days = config.categories.stale_project_days;
-        let git_roots = PROJECT_INDEX.git_roots();
+        let index = project_index::current();
+        let git_roots = index.git_roots();
 
         git_roots
             .par_iter()
@@ -58,18 +58,15 @@ fn scan_stale_project(root: &Path, stale_days: u64) -> Vec<ScannedEntry> {
 
     for &dir_name in BUILD_DIRS.iter().chain(DEPS_DIRS.iter()) {
         let dir = root.join(dir_name);
-        if dir.exists() && dir.is_dir() {
-            let size = walker::dir_size(&dir);
-            if size > 0 {
-                entries.push(ScannedEntry {
-                    path: dir,
-                    size,
-                    category: Category::StaleProject,
-                    safety: SafetyLevel::Caution,
-                    description: format!("Stale: {project_name} ({days} days) - {dir_name}"),
-                    item_count: None,
-                });
-            }
+        if dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && !project_index::holds_tracked_files(&dir)
+        {
+            entries.extend(ScannedEntry::measured(
+                dir,
+                Category::StaleProject,
+                SafetyLevel::Caution,
+                format!("Stale: {project_name} ({days} days) - {dir_name}"),
+            ));
         }
     }
 

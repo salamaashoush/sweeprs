@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock};
 use std::time::SystemTime;
 
 use rayon::prelude::*;
@@ -17,11 +17,68 @@ pub struct IndexedDir {
     pub mtime: u64,
 }
 
-/// Pre-built index of all directories under the standard search roots, walked once.
+/// One scan's index: the roots it covers, and the walk once something asked.
+struct Generation {
+    roots: Vec<String>,
+    index: OnceLock<Arc<ProjectIndex>>,
+}
+
+impl Generation {
+    fn new(roots: Vec<String>) -> Arc<Self> {
+        Arc::new(Self {
+            roots,
+            index: OnceLock::new(),
+        })
+    }
+}
+
+static CURRENT: LazyLock<RwLock<Arc<Generation>>> =
+    LazyLock::new(|| RwLock::new(Generation::new(default_roots())));
+
+fn default_roots() -> Vec<String> {
+    DEFAULT_SEARCH_ROOTS
+        .iter()
+        .map(|r| (*r).to_owned())
+        .collect()
+}
+
+/// The roots to search: `scan.project_roots`, or the standard ones.
+pub fn search_roots(configured: &[String]) -> Vec<String> {
+    if configured.is_empty() {
+        default_roots()
+    } else {
+        configured.to_vec()
+    }
+}
+
+/// Forget the last scan's index, so a rescan in a long-lived process (the
+/// monitor, the TUI) sees projects as they are now.
+pub fn reset(configured_roots: &[String]) {
+    *CURRENT.write().unwrap_or_else(PoisonError::into_inner) =
+        Generation::new(search_roots(configured_roots));
+}
+
+/// The index of all directories under the search roots, walked once per scan.
 ///
-/// `BuildArtifactRule`, `InstalledDepsRule`, and `GitignoredRule` all filter over
-/// this shared index instead of each doing their own depth-6 walk.
-pub static PROJECT_INDEX: LazyLock<ProjectIndex> = LazyLock::new(ProjectIndex::build);
+/// The walk runs on a thread and a pool of its own. A rule asks for the index
+/// from a rayon worker; building it there would let that worker pick up another
+/// rule while it waits, which would ask for the same index and wait on itself.
+pub fn current() -> Arc<ProjectIndex> {
+    let generation = Arc::clone(&CURRENT.read().unwrap_or_else(PoisonError::into_inner));
+    Arc::clone(generation.index.get_or_init(|| {
+        let roots: Vec<&str> = generation.roots.iter().map(String::as_str).collect();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let build = || ProjectIndex::build_with_roots(&roots);
+                rayon::ThreadPoolBuilder::new()
+                    .build()
+                    .map_or_else(|_| build(), |pool| pool.install(build))
+            })
+            .join()
+            .map_or_else(|_| Arc::new(ProjectIndex::empty()), Arc::new)
+        })
+    }))
+}
 
 const MAX_SCAN_DEPTH: usize = 6;
 
@@ -113,8 +170,12 @@ struct CachedIndex {
 }
 
 impl ProjectIndex {
-    fn build() -> Self {
-        Self::build_with_roots(DEFAULT_SEARCH_ROOTS)
+    fn empty() -> Self {
+        Self {
+            dirs: Vec::new(),
+            git_roots: Vec::new(),
+            object_stores: Vec::new(),
+        }
     }
 
     fn cache_path() -> PathBuf {
@@ -213,7 +274,7 @@ impl ProjectIndex {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string(&cached) {
-            let _ = std::fs::write(&cache_path, json);
+            let _ = crate::util::write_atomic(&cache_path, json.as_bytes());
         }
     }
 
@@ -350,6 +411,42 @@ pub fn is_disposable_dir(name: &str) -> bool {
     SKIP_DIRS.contains(name)
 }
 
+/// Whether git tracks something in `dir`, in which case it is part of the
+/// project whatever its name: a committed `vendor`, `dist` or `build` is source.
+///
+/// Only names people also use for their own files are worth the question. When
+/// git cannot answer, the answer is yes.
+pub fn holds_tracked_files(dir: &Path) -> bool {
+    const AMBIGUOUS: &[&str] = &[
+        "vendor", "build", "Build", "dist", "out", "bin", "obj", "coverage", "Pods", "target",
+        "bundle", ".yarn", "venv",
+    ];
+    if !dir
+        .file_name()
+        .is_some_and(|name| AMBIGUOUS.iter().any(|n| name == *n))
+    {
+        return false;
+    }
+    tracked_in(dir)
+}
+
+/// Whether git tracks something in `dir`; yes when git cannot say.
+pub fn tracked_in(dir: &Path) -> bool {
+    let Some(parent) = dir.parent() else {
+        return true;
+    };
+    if !dir.ancestors().skip(1).any(|p| p.join(".git").exists()) {
+        return false;
+    }
+    let (parent, dir) = (parent.display().to_string(), dir.display().to_string());
+    crate::util::run_with_timeout(
+        &["git", "-C", &parent, "ls-files", "-z", "--", &dir],
+        std::time::Duration::from_secs(20),
+    )
+    .success()
+    .is_none_or(|output| !output.stdout.is_empty())
+}
+
 /// The git directory a working tree uses, and the store it ultimately shares.
 ///
 /// For a plain clone both are `<root>/.git`. For a linked worktree the `.git`
@@ -456,7 +553,7 @@ fn walk_dir(dir: &Path, depth: usize, dirs: &mut Vec<IndexedDir>, git_roots: &mu
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

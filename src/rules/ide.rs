@@ -1,16 +1,8 @@
 use crate::config::Config;
-use crate::rules::{CleanupRule, cache_rule};
+use crate::rules::CleanupRule;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
 use crate::scanner::walker;
 use std::time::SystemTime;
-
-cache_rule!(
-    XcodeCacheRule,
-    "Xcode caches",
-    Category::IdeCache,
-    SafetyLevel::Safe,
-    "Library/Caches/com.apple.dt.Xcode"
-);
 
 pub struct JetBrainsCacheRule;
 
@@ -69,74 +61,21 @@ fn scan_jetbrains_dir(dir: &std::path::Path, prefixes: &[&str], entries: &mut Ve
         if prefixes.iter().any(|p| name_str.starts_with(p)) {
             let path = entry.path();
             if path.is_dir() {
-                let size = walker::dir_size(&path);
-                if size > 0 {
-                    entries.push(ScannedEntry {
-                        path,
-                        size,
-                        category: Category::IdeCache,
-                        safety: SafetyLevel::Safe,
-                        description: format!("{name_str} cache"),
-                        item_count: None,
-                    });
-                }
+                entries.extend(ScannedEntry::measured(
+                    path,
+                    Category::IdeCache,
+                    SafetyLevel::Safe,
+                    format!("{name_str} cache"),
+                ));
             }
         }
     }
 }
 
-cache_rule!(
-    ZedCacheRule,
-    "Zed cache",
-    Category::IdeCache,
-    SafetyLevel::Safe,
-    "Library/Caches/dev.zed.Zed",
-    ".cache/zed"
-);
-
-cache_rule!(
-    SublimeCacheRule,
-    "Sublime Text cache",
-    Category::IdeCache,
-    SafetyLevel::Safe,
-    "Library/Caches/com.sublimetext.4",
-    ".cache/sublime-text"
-);
-
-cache_rule!(
-    XcodeProductsRule,
-    "Xcode Products",
-    Category::IdeCache,
-    SafetyLevel::Safe,
-    "Library/Developer/Xcode/Products"
-);
-
-cache_rule!(
-    XcodeIBSupportRule,
-    "Xcode IB Support",
-    Category::IdeCache,
-    SafetyLevel::Safe,
-    "Library/Developer/Xcode/UserData/IB Support"
-);
-
-cache_rule!(
-    XcodeDocIndexRule,
-    "Xcode DocumentationIndex",
-    Category::IdeCache,
-    SafetyLevel::Safe,
-    "Library/Developer/Xcode/DocumentationIndex"
-);
-
 pub fn rules() -> Vec<Box<dyn CleanupRule>> {
     vec![
         Box::new(EditorCacheRule),
-        Box::new(XcodeCacheRule),
         Box::new(JetBrainsCacheRule),
-        Box::new(ZedCacheRule),
-        Box::new(SublimeCacheRule),
-        Box::new(XcodeProductsRule),
-        Box::new(XcodeIBSupportRule),
-        Box::new(XcodeDocIndexRule),
         Box::new(OrphanedWorkspaceStorageRule),
         Box::new(EditorStateBackupRule),
         Box::new(EditorLocalHistoryRule),
@@ -180,13 +119,14 @@ impl CleanupRule for ObsoleteExtensionsRule {
             .filter_map(|path| {
                 let size = walker::dir_size(&path);
                 let name = path.file_name()?.to_string_lossy().into_owned();
-                (size > 0).then(|| ScannedEntry {
-                    path,
-                    size,
-                    category: Category::IdeCache,
-                    safety: SafetyLevel::Safe,
-                    description: format!("Replaced extension: {name}"),
-                    item_count: None,
+                (size > 0).then(|| {
+                    ScannedEntry::new(
+                        path,
+                        size,
+                        Category::IdeCache,
+                        SafetyLevel::Safe,
+                        format!("Replaced extension: {name}"),
+                    )
                 })
             })
             .collect()
@@ -281,15 +221,12 @@ impl CleanupRule for EditorCacheRule {
                     if !path.is_dir() {
                         return None;
                     }
-                    let size = walker::dir_size(&path);
-                    (size > 0).then(|| ScannedEntry {
+                    ScannedEntry::measured(
                         path,
-                        size,
-                        category: Category::IdeCache,
-                        safety: SafetyLevel::Safe,
-                        description: format!("{editor} {subdir}"),
-                        item_count: None,
-                    })
+                        Category::IdeCache,
+                        SafetyLevel::Safe,
+                        format!("{editor} {subdir}"),
+                    )
                 })
             })
             .collect()
@@ -379,17 +316,16 @@ impl CleanupRule for OrphanedWorkspaceStorageRule {
                         if size == 0 {
                             return None;
                         }
-                        Some(ScannedEntry {
+                        Some(ScannedEntry::new(
                             path,
                             size,
-                            category: Category::IdeCache,
-                            safety: SafetyLevel::Caution,
-                            description: format!(
+                            Category::IdeCache,
+                            SafetyLevel::Caution,
+                            format!(
                                 "{editor} workspace state for deleted {}",
                                 crate::util::tilde_path(&folder)
                             ),
-                            item_count: None,
-                        })
+                        ))
                     })
                     .collect::<Vec<_>>()
             })
@@ -431,16 +367,14 @@ impl CleanupRule for EditorStateBackupRule {
                     .file_name()?
                     .to_string_lossy()
                     .to_string();
-                Some(ScannedEntry {
-                    path: backup,
-                    size,
-                    category: Category::IdeCache,
-                    safety: SafetyLevel::Caution,
-                    description: format!(
+                Some(ScannedEntry::new(backup,
+size,
+Category::IdeCache,
+SafetyLevel::Caution,
+format!(
                         "{editor} state database rollback copy (only read if the live database fails)"
                     ),
-                    item_count: None,
-                })
+))
             })
             .collect()
     }
@@ -517,20 +451,18 @@ impl CleanupRule for EditorLocalHistoryRule {
                     .to_string_lossy()
                     .to_string();
                 let days = config.categories.editor_history_days;
-                Some(ScannedEntry {
-                    path: std::path::PathBuf::from(format!(
+                Some(ScannedEntry::new(std::path::PathBuf::from(format!(
                         "editor-history:{}",
                         history.display()
                     )),
-                    size,
-                    category: Category::IdeCache,
-                    safety: SafetyLevel::Caution,
-                    description: format!(
+size,
+Category::IdeCache,
+SafetyLevel::Caution,
+format!(
                         "{editor} local file history: {} of {total} files untouched for {days}+ days",
                         aged.len()
                     ),
-                    item_count: Some(aged.len()),
-                })
+).with_count(aged.len()))
             })
             .collect()
     }

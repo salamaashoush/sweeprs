@@ -46,17 +46,16 @@ impl CleanupRule for HeldSpaceRule {
                 }
                 let name = exe.file_name()?.to_string_lossy().into_owned();
                 let orphaned = parent_of(pid) == Some(1);
-                Some(ScannedEntry {
-                    path: PathBuf::from(format!("{PREFIX}{pid}:{}", exe.display())),
-                    size: held,
-                    category: Category::SystemJunk,
-                    safety: SafetyLevel::Danger,
-                    description: format!(
+                Some(ScannedEntry::new(
+                    PathBuf::from(format!("{PREFIX}{pid}:{}", exe.display())),
+                    held,
+                    Category::SystemJunk,
+                    SafetyLevel::Danger,
+                    format!(
                         "Deleted files kept open by {name} (pid {pid}{})",
                         if orphaned { ", orphaned" } else { "" }
                     ),
-                    item_count: None,
-                })
+                ))
             })
             .collect()
     }
@@ -192,17 +191,14 @@ pub fn clean(path_str: &str) -> io::Result<Option<u64>> {
             "pid {pid} is no longer {exe}; left alone"
         )));
     }
-    let target = nix::unistd::Pid::from_raw(
-        i32::try_from(pid).map_err(|_| io::Error::other("pid out of range"))?,
-    );
-    nix::sys::signal::kill(target, nix::sys::signal::Signal::SIGTERM).map_err(io::Error::from)?;
+    crate::sys::request_quit(pid)?;
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if nix::sys::signal::kill(target, None).is_err() {
+        std::thread::sleep(Duration::from_millis(200));
+        if crate::process::name_of(pid).is_none() {
             return Ok(None);
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
     Err(io::Error::other(format!(
         "pid {pid} was asked to quit and is still running"

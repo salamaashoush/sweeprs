@@ -200,6 +200,7 @@ impl Tree {
 
     pub fn apply_search_filter(&mut self, query: &str) {
         self.cached_rows = None;
+        self.invalidate_checks();
         if query.is_empty() {
             for cat in &mut self.categories {
                 cat.hidden = false;
@@ -392,7 +393,8 @@ impl Tree {
         match row {
             RowRef::Category(ci) => {
                 let new_state = self.category_check_state(ci) != CheckState::Checked;
-                for group in &mut self.categories[ci].groups {
+                // A search hides groups; what is not on screen is not chosen.
+                for group in self.categories[ci].groups.iter_mut().filter(|g| !g.hidden) {
                     for entry in group.entries.iter_mut().filter(|e| e.selectable()) {
                         entry.checked = new_state;
                     }
@@ -531,7 +533,12 @@ fn compute_category_check_state_from_groups(
     }
     let mut any_checked = false;
     let mut any_unchecked = false;
-    for &state in group_states {
+    let visible = cat
+        .groups
+        .iter()
+        .zip(group_states)
+        .filter(|(g, _)| !g.hidden);
+    for (_, &state) in visible {
         match state {
             CheckState::Partial => return CheckState::Partial,
             CheckState::Checked => any_checked = true,
@@ -561,6 +568,26 @@ mod tests {
             description: "Agent worktrees".to_owned(),
             item_count: None,
         }
+    }
+
+    #[test]
+    fn selecting_a_category_during_a_search_takes_only_what_is_shown() {
+        let mut wanted = entry("/home/me/a/target", SafetyLevel::Safe);
+        wanted.description = "Rust target/".to_owned();
+        let mut other = entry("/home/me/b/data", SafetyLevel::Safe);
+        other.description = "Something else".to_owned();
+        let mut tree = Tree::from_scan_result(&ScanResult {
+            entries: vec![wanted, other],
+            total_size: 20,
+            disk_info: None,
+            scan_duration_secs: None,
+        });
+        tree.apply_search_filter("rust");
+        tree.toggle(RowRef::Category(0));
+        assert_eq!(tree.selected_entries().len(), 1);
+        assert_eq!(tree.category_check_state(0), CheckState::Checked);
+        tree.toggle(RowRef::Category(0));
+        assert!(tree.selected_entries().is_empty());
     }
 
     #[test]

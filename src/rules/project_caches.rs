@@ -3,7 +3,7 @@ use rayon::prelude::*;
 use crate::config::Config;
 use crate::rules::CleanupRule;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
-use crate::scanner::project_index::PROJECT_INDEX;
+use crate::scanner::project_index;
 use crate::scanner::walker;
 
 /// Framework caches and build output that live inside a project.
@@ -59,7 +59,7 @@ fn collect(
     category: Category,
     safety: SafetyLevel,
 ) -> Vec<ScannedEntry> {
-    PROJECT_INDEX
+    project_index::current()
         .find_matching_dirs(markers)
         .par_iter()
         .filter_map(|(path, label)| {
@@ -71,14 +71,16 @@ fn collect(
                 .parent()
                 .and_then(|p| p.file_name())
                 .map_or_else(String::new, |n| n.to_string_lossy().to_string());
-            Some(ScannedEntry {
-                path: path.clone(),
-                size,
-                category,
-                safety,
-                description: format!("{label} in {project}"),
-                item_count: Some(count),
-            })
+            Some(
+                ScannedEntry::new(
+                    path.clone(),
+                    size,
+                    category,
+                    safety,
+                    format!("{label} in {project}"),
+                )
+                .with_count(count),
+            )
         })
         .collect()
 }

@@ -3,12 +3,12 @@ use rayon::prelude::*;
 use crate::config::Config;
 use crate::rules::CleanupRule;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
-use crate::scanner::project_index::PROJECT_INDEX;
+use crate::scanner::project_index;
 use crate::scanner::walker;
 
 /// Scan for __pycache__ directories and .pyc files within discovered projects.
 ///
-/// Uses the shared `PROJECT_INDEX` to avoid redundant directory walks.
+/// Uses the shared project index to avoid redundant directory walks.
 pub struct PycacheRule;
 
 impl CleanupRule for PycacheRule {
@@ -22,7 +22,7 @@ impl CleanupRule for PycacheRule {
 
     fn scan(&self, _config: &Config) -> Vec<ScannedEntry> {
         // Find all __pycache__ directories from the project index
-        let pycache_dirs: Vec<_> = PROJECT_INDEX
+        let pycache_dirs: Vec<_> = project_index::current()
             .find_dirs_by_name("__pycache__")
             .into_iter()
             .collect();
@@ -37,14 +37,13 @@ impl CleanupRule for PycacheRule {
             .filter_map(|path| {
                 let size = walker::dir_size(path);
                 if size > 0 {
-                    Some(ScannedEntry {
-                        path: path.clone(),
+                    Some(ScannedEntry::new(
+                        path.clone(),
                         size,
-                        category: Category::BuildArtifact,
-                        safety: SafetyLevel::Safe,
-                        description: "__pycache__/".to_owned(),
-                        item_count: None,
-                    })
+                        Category::BuildArtifact,
+                        SafetyLevel::Safe,
+                        "__pycache__/",
+                    ))
                 } else {
                     None
                 }

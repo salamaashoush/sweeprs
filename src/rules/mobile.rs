@@ -1,26 +1,9 @@
 use crate::config::Config;
-use crate::rules::{CleanupRule, cache_rule};
+use crate::rules::CleanupRule;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
 use crate::scanner::walker;
 
 // -- cache_rule! rules --
-
-cache_rule!(
-    XcodeDeviceSupportRule,
-    "Xcode Device Support",
-    Category::MobileBackup,
-    SafetyLevel::Safe,
-    "Library/Developer/Xcode/iOS DeviceSupport",
-    "Library/Developer/Xcode/watchOS DeviceSupport"
-);
-
-cache_rule!(
-    XcodeDocSetsRule,
-    "Xcode Documentation",
-    Category::MobileBackup,
-    SafetyLevel::Safe,
-    "Library/Developer/Shared/Documentation/DocSets"
-);
 
 // -- Custom rule --
 
@@ -66,14 +49,14 @@ impl CleanupRule for IosBackupRule {
                 // Try to extract a useful date from the backup's Info.plist
                 let description = format!("Device backup: {dir_name}");
 
-                entries.push(ScannedEntry {
+                entries.push(ScannedEntry::new(
                     path,
                     size,
-                    category: Category::MobileBackup,
-                    safety: SafetyLevel::Caution,
+                    Category::MobileBackup,
+                    // For a lost or broken phone this is the only copy.
+                    SafetyLevel::Danger,
                     description,
-                    item_count: None,
-                });
+                ));
             }
         }
 
@@ -82,9 +65,5 @@ impl CleanupRule for IosBackupRule {
 }
 
 pub fn rules() -> Vec<Box<dyn CleanupRule>> {
-    vec![
-        Box::new(IosBackupRule),
-        Box::new(XcodeDeviceSupportRule),
-        Box::new(XcodeDocSetsRule),
-    ]
+    vec![Box::new(IosBackupRule)]
 }

@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::rules::CleanupRule;
 use crate::scanner::cli_cache;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
+use crate::util::parse_decimal_size;
 
 /// Detects reclaimable space from `brew cleanup -n` (outdated downloads,
 /// old portable-ruby versions, stale cache files).
@@ -32,14 +33,13 @@ impl CleanupRule for BrewCleanupRule {
             } else {
                 "brew cleanup failed (check brew installation)"
             };
-            return vec![ScannedEntry {
-                path: std::path::PathBuf::from("brew:warning:cleanup"),
-                size: 0,
-                category: Category::PackageCache,
-                safety: SafetyLevel::Error,
-                description: msg.to_owned(),
-                item_count: None,
-            }];
+            return vec![ScannedEntry::new(
+                std::path::PathBuf::from("brew:warning:cleanup"),
+                0,
+                Category::PackageCache,
+                SafetyLevel::Error,
+                msg.to_owned(),
+            )];
         }
 
         // Last line of `brew cleanup -n` looks like:
@@ -55,14 +55,16 @@ impl CleanupRule for BrewCleanupRule {
             .filter(|l| l.starts_with("Would remove"))
             .count();
 
-        vec![ScannedEntry {
-            path: std::path::PathBuf::from("brew:cleanup"),
-            size,
-            category: Category::PackageCache,
-            safety: SafetyLevel::Safe,
-            description: format!("Homebrew outdated cache ({item_count} items, brew cleanup)"),
-            item_count: Some(item_count),
-        }]
+        vec![
+            ScannedEntry::new(
+                std::path::PathBuf::from("brew:cleanup"),
+                size,
+                Category::PackageCache,
+                SafetyLevel::Safe,
+                format!("Homebrew outdated cache ({item_count} items, brew cleanup)"),
+            )
+            .with_count(item_count),
+        ]
     }
 }
 
@@ -87,14 +89,13 @@ impl CleanupRule for BrewAutoremoveRule {
             } else {
                 "brew autoremove failed (check brew installation)"
             };
-            return vec![ScannedEntry {
-                path: std::path::PathBuf::from("brew:warning:autoremove"),
-                size: 0,
-                category: Category::PackageCache,
-                safety: SafetyLevel::Error,
-                description: msg.to_owned(),
-                item_count: None,
-            }];
+            return vec![ScannedEntry::new(
+                std::path::PathBuf::from("brew:warning:autoremove"),
+                0,
+                Category::PackageCache,
+                SafetyLevel::Error,
+                msg.to_owned(),
+            )];
         }
 
         // Output format:
@@ -135,17 +136,19 @@ impl CleanupRule for BrewAutoremoveRule {
             return Vec::new();
         }
 
-        vec![ScannedEntry {
-            path: std::path::PathBuf::from("brew:autoremove"),
-            size: total_size,
-            category: Category::PackageCache,
-            safety: SafetyLevel::Safe,
-            description: format!(
-                "Homebrew unneeded deps ({} formulae, brew autoremove)",
-                formulae.len()
-            ),
-            item_count: Some(formulae.len()),
-        }]
+        vec![
+            ScannedEntry::new(
+                std::path::PathBuf::from("brew:autoremove"),
+                total_size,
+                Category::PackageCache,
+                SafetyLevel::Safe,
+                format!(
+                    "Homebrew unneeded deps ({} formulae, brew autoremove)",
+                    formulae.len()
+                ),
+            )
+            .with_count(formulae.len()),
+        ]
     }
 }
 
@@ -155,30 +158,10 @@ fn parse_brew_free_size(stdout: &str) -> u64 {
     for line in stdout.lines().rev() {
         if let Some(rest) = line.strip_prefix("==> This operation would free approximately ") {
             let size_str = rest.trim_end_matches(" of disk space.");
-            return parse_brew_size(size_str);
+            return parse_decimal_size(size_str).unwrap_or(0);
         }
     }
     0
-}
-
-fn parse_brew_size(s: &str) -> u64 {
-    let s = s.trim();
-    let (num_str, multiplier) = if let Some(n) = s.strip_suffix("GB") {
-        (n, 1_000_000_000u64)
-    } else if let Some(n) = s.strip_suffix("MB") {
-        (n, 1_000_000u64)
-    } else if let Some(n) = s.strip_suffix("KB") {
-        (n, 1_000u64)
-    } else if let Some(n) = s.strip_suffix('B') {
-        (n, 1u64)
-    } else {
-        return 0;
-    };
-
-    num_str
-        .trim()
-        .parse::<f64>()
-        .map_or(0, |n| (n * multiplier as f64) as u64)
 }
 
 /// Run the appropriate brew command for a synthetic `brew:` entry.
@@ -195,20 +178,10 @@ pub fn clean_brew_entry(entry_path: &str) -> Result<Option<u64>, std::io::Error>
         }
     };
 
-    let output = std::process::Command::new("brew")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()?;
-
-    if !output.status.success() {
-        return Err(std::io::Error::other(format!(
-            "brew {} failed with exit code {}",
-            args.join(" "),
-            output.status
-        )));
-    }
+    let command: Vec<&str> = std::iter::once("brew")
+        .chain(args.iter().copied())
+        .collect();
+    let output = crate::util::run_checked(&command, std::time::Duration::from_hours(1))?;
 
     // brew prints its own tally; prefer it over the dry-run estimate the scan used.
     Ok(parse_freed(&String::from_utf8_lossy(&output.stdout)))
@@ -219,7 +192,7 @@ fn parse_freed(stdout: &str) -> Option<u64> {
     stdout.lines().rev().find_map(|line| {
         let rest = line.split_once("freed approximately")?.1;
         let amount = rest.split_whitespace().next()?;
-        Some(parse_brew_size(amount)).filter(|bytes| *bytes > 0)
+        parse_decimal_size(amount).filter(|bytes| *bytes > 0)
     })
 }
 

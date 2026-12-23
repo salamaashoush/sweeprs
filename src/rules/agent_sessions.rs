@@ -25,7 +25,7 @@ use rustc_hash::FxHashSet;
 use crate::config::Config;
 use crate::rules::CleanupRule;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
-use crate::scanner::project_index::{self, PROJECT_INDEX};
+use crate::scanner::project_index;
 use crate::scanner::walker;
 use crate::util::{self, CommandOutcome};
 
@@ -44,7 +44,6 @@ pub struct AgentCheckpointRule;
 pub struct AgentScratchRule;
 pub struct OrphanedAgentStateRule;
 pub struct AgentWorktreeRule;
-pub struct AgentScratchpadRule;
 
 fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_default()
@@ -167,21 +166,7 @@ fn cutoff(config: &Config) -> Duration {
 }
 
 fn entry(path: PathBuf, size: u64, safety: SafetyLevel, description: String) -> ScannedEntry {
-    ScannedEntry {
-        path,
-        size,
-        category: Category::AgentSession,
-        safety,
-        description,
-        item_count: None,
-    }
-}
-
-/// Direct children of `dir`, or nothing if it does not exist.
-fn children(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir)
-        .map(|read_dir| read_dir.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default()
+    ScannedEntry::new(path, size, Category::AgentSession, safety, description)
 }
 
 /// One entry per child of each source that has aged past `cutoff`.
@@ -193,7 +178,7 @@ fn aged_children(
 ) -> Vec<ScannedEntry> {
     let paths = sources
         .into_iter()
-        .flat_map(|(dir, label)| children(&dir).into_iter().map(move |p| (p, label)))
+        .flat_map(|(dir, label)| walker::children(&dir).into_iter().map(move |p| (p, label)))
         .collect();
     aged_paths(paths, cutoff, min_size, safety)
 }
@@ -224,7 +209,7 @@ fn aged_paths(
 fn claude_transcripts(cutoff: Duration) -> Vec<ScannedEntry> {
     let projects = claude_home().join("projects");
 
-    children(&projects)
+    walker::children(&projects)
         .par_iter()
         .flat_map(|slug| {
             let project = slug
@@ -233,7 +218,7 @@ fn claude_transcripts(cutoff: Duration) -> Vec<ScannedEntry> {
                 .to_string_lossy()
                 .replace('-', "/");
 
-            children(slug)
+            walker::children(slug)
                 .into_iter()
                 .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
                 .filter_map(|transcript| {
@@ -264,7 +249,7 @@ fn claude_transcripts(cutoff: Duration) -> Vec<ScannedEntry> {
 }
 
 fn jsonl_under(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    for path in children(dir) {
+    for path in walker::children(dir) {
         if path.is_dir() {
             if depth > 0 {
                 jsonl_under(&path, depth - 1, out);
@@ -314,14 +299,22 @@ fn per_session_sources() -> Vec<(PathBuf, &'static str)> {
         (copilot.join("history-session-state"), "Copilot CLI session"),
         (copilot.join("session-state"), "Copilot CLI session"),
         (gemini_home().join("history"), "Gemini CLI chat history"),
+        (
+            gemini_home().join("antigravity-cli/brain"),
+            "Antigravity session",
+        ),
+        (
+            gemini_home().join("antigravity-cli/conversations"),
+            "Antigravity conversation",
+        ),
         (cline.join("sessions"), "Cline session"),
         (cline.join("tasks"), "Cline task"),
     ];
 
-    for project in children(&cursor.join("projects")) {
+    for project in walker::children(&cursor.join("projects")) {
         sources.push((project.join("agent-transcripts"), "Cursor agent transcript"));
     }
-    for project in children(&qwen_home().join("projects")) {
+    for project in walker::children(&qwen_home().join("projects")) {
         sources.push((project.join("chats"), "Qwen Code chat"));
     }
 
@@ -345,7 +338,7 @@ fn is_sha256_name(path: &Path) -> bool {
 }
 
 fn gemini_project_dirs(tmp: &Path) -> Vec<PathBuf> {
-    children(tmp)
+    walker::children(tmp)
         .into_iter()
         .filter(|p| p.join(".project_root").is_file() || is_sha256_name(p))
         .collect()
@@ -361,7 +354,7 @@ fn project_session_dirs() -> Vec<(PathBuf, &'static str)> {
     let gemini = gemini_project_dirs(&gemini_home().join("tmp"))
         .into_iter()
         .map(|p| (p, "Gemini CLI project sessions and checkpoints"));
-    let qwen = children(&qwen_home().join("tmp"))
+    let qwen = walker::children(&qwen_home().join("tmp"))
         .into_iter()
         .filter(|p| is_sha256_name(p))
         .map(|p| (p, "Qwen Code project checkpoints"));
@@ -394,7 +387,7 @@ fn whole_session_stores() -> Vec<(PathBuf, &'static str)> {
 
 /// Aider writes its chat log into the repository it was run in.
 fn aider_histories(cutoff: Duration) -> Vec<ScannedEntry> {
-    PROJECT_INDEX
+    project_index::current()
         .git_roots()
         .par_iter()
         .filter_map(|root| {
@@ -550,7 +543,7 @@ impl CleanupRule for AgentScratchRule {
 
                 // Prefer per-item entries so a directory holding one live
                 // session and twenty dead ones is not offered wholesale.
-                let mut entries: Vec<ScannedEntry> = children(&root)
+                let mut entries: Vec<ScannedEntry> = walker::children(&root)
                     .into_iter()
                     .filter_map(|path| {
                         let (days, size) = aged(&path, cutoff)?;
@@ -592,8 +585,8 @@ impl CleanupRule for AgentScratchRule {
 /// Session ids that still have a Claude Code transcript.
 fn live_claude_sessions() -> FxHashSet<String> {
     let mut live = FxHashSet::default();
-    for slug in children(&claude_home().join("projects")) {
-        for file in children(&slug) {
+    for slug in walker::children(&claude_home().join("projects")) {
+        for file in walker::children(&slug) {
             if file.extension().is_some_and(|e| e == "jsonl")
                 && let Some(stem) = file.file_stem()
             {
@@ -655,11 +648,11 @@ impl CleanupRule for OrphanedAgentStateRule {
                 "Claude Code todo list for a deleted session",
             ),
         ] {
-            candidates.extend(children(&dir).into_iter().map(|p| (p, label)));
+            candidates.extend(walker::children(&dir).into_iter().map(|p| (p, label)));
         }
-        for slug in children(&claude.join("projects")) {
+        for slug in walker::children(&claude.join("projects")) {
             candidates.extend(
-                children(&slug)
+                walker::children(&slug)
                     .into_iter()
                     .filter(|p| p.is_dir())
                     .map(|p| (p, "Claude Code tool results for a deleted session")),
@@ -794,7 +787,7 @@ fn worktree_keep_reason(worktree: &Path) -> Option<&'static str> {
 
 /// Checkouts up to `depth` levels below `dir`.
 fn find_checkouts(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    for path in children(dir) {
+    for path in walker::children(dir) {
         if !path.is_dir() {
             continue;
         }
@@ -815,7 +808,7 @@ fn worktree_candidates() -> Vec<PathBuf> {
     find_checkouts(&home().join(".cursor/worktrees"), 2, &mut found);
     find_checkouts(&codex_home().join("worktrees"), 2, &mut found);
     find_checkouts(&xdg_data().join("opencode/worktree"), 2, &mut found);
-    for repo in PROJECT_INDEX.git_roots() {
+    for repo in project_index::current().git_roots() {
         find_checkouts(&repo.join(".claude/worktrees"), 1, &mut found);
     }
     found.sort();
@@ -909,110 +902,6 @@ pub fn clean_agent_worktree(entry_path: &str) -> io::Result<Option<u64>> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Session scratchpads
-// ---------------------------------------------------------------------------
-
-/// Per-session working directories agents are handed instead of `/tmp`.
-///
-/// Laid out as `<tmp>/claude-<uid>/<project-slug>/<session-id>/`, so a session
-/// still in progress is distinguishable from one that ended months ago. Only
-/// this user's root is considered; other users' are not ours to judge.
-///
-/// `CLAUDE_CODE_TMPDIR` moves the tree, and on Linux so does `$TMPDIR`. macOS
-/// uses `/private/tmp` whatever `$TMPDIR` says.
-fn scratchpad_roots() -> Vec<PathBuf> {
-    let Some(uid) = current_uid() else {
-        return Vec::new();
-    };
-    let mut bases: Vec<PathBuf> = env_dir("CLAUDE_CODE_TMPDIR").into_iter().collect();
-    if cfg!(target_os = "macos") {
-        bases.push(PathBuf::from("/private/tmp"));
-    } else {
-        bases.extend(env_dir("TMPDIR"));
-        bases.push(PathBuf::from("/tmp"));
-    }
-
-    let mut roots: Vec<PathBuf> = bases
-        .into_iter()
-        .map(|base| base.join(format!("claude-{uid}")))
-        .filter(|root| root.is_dir())
-        .map(|root| root.canonicalize().unwrap_or(root))
-        .collect();
-    roots.sort();
-    roots.dedup();
-    roots
-}
-
-#[cfg(unix)]
-fn current_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    home().metadata().ok().map(|m| m.uid())
-}
-
-#[cfg(not(unix))]
-fn current_uid() -> Option<u32> {
-    None
-}
-
-impl CleanupRule for AgentScratchpadRule {
-    fn name(&self) -> &'static str {
-        "Agent session scratchpads"
-    }
-
-    fn category(&self) -> Category {
-        Category::AgentSession
-    }
-
-    fn scan(&self, config: &Config) -> Vec<ScannedEntry> {
-        let cutoff = cutoff(config);
-        let live = live_claude_sessions();
-
-        scratchpad_roots()
-            .iter()
-            .flat_map(|root| children(root))
-            .collect::<Vec<_>>()
-            .par_iter()
-            .flat_map(|project| {
-                let slug = project
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-
-                children(project)
-                    .into_iter()
-                    .filter_map(|session| {
-                        let session_id = session.file_name()?.to_string_lossy().to_string();
-                        if !is_session_id(&session_id) {
-                            return None;
-                        }
-                        // A scratchpad whose session is gone is unreachable
-                        // once it is a day old; one with a transcript waits.
-                        let orphaned = !live.is_empty() && !live.contains(&session_id);
-                        let gate = if orphaned { ORPHAN_MIN_AGE } else { cutoff };
-                        let (days, size) = aged(&session, gate)?;
-                        if size < MIN_SCRATCH_SIZE {
-                            return None;
-                        }
-                        let detail = if orphaned {
-                            "session no longer exists".to_owned()
-                        } else {
-                            format!("{days} days idle")
-                        };
-                        Some(entry(
-                            session,
-                            size,
-                            SafetyLevel::Caution,
-                            format!("Agent scratchpad ({detail}) for {slug}"),
-                        ))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    }
-}
-
 pub fn rules() -> Vec<Box<dyn CleanupRule>> {
     vec![
         Box::new(AgentTranscriptRule),
@@ -1020,7 +909,6 @@ pub fn rules() -> Vec<Box<dyn CleanupRule>> {
         Box::new(AgentScratchRule),
         Box::new(OrphanedAgentStateRule),
         Box::new(AgentWorktreeRule),
-        Box::new(AgentScratchpadRule),
     ]
 }
 
@@ -1176,7 +1064,7 @@ mod tests {
 
         assert!(!worktree.exists());
         assert!(
-            children(&repo.join(".git/worktrees")).is_empty(),
+            walker::children(&repo.join(".git/worktrees")).is_empty(),
             "the store still lists the worktree"
         );
     }

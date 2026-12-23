@@ -44,17 +44,12 @@ impl CleanupRule for RustToolchainRule {
                     continue;
                 }
 
-                let size = walker::dir_size(&path);
-                if size > 0 {
-                    entries.push(ScannedEntry {
-                        path,
-                        size,
-                        category: Category::Toolchain,
-                        safety: SafetyLevel::Caution,
-                        description: format!("Rust toolchain: {name_str}"),
-                        item_count: None,
-                    });
-                }
+                entries.extend(ScannedEntry::measured(
+                    path,
+                    Category::Toolchain,
+                    SafetyLevel::Caution,
+                    format!("Rust toolchain: {name_str}"),
+                ));
             }
         }
 
@@ -64,14 +59,13 @@ impl CleanupRule for RustToolchainRule {
             if dir.exists() {
                 let size = walker::dir_size(&dir);
                 if size > 1024 {
-                    entries.push(ScannedEntry {
-                        path: dir,
+                    entries.push(ScannedEntry::new(
+                        dir,
                         size,
-                        category: Category::Toolchain,
-                        safety: SafetyLevel::Safe,
-                        description: format!("Rustup {subdir} cache"),
-                        item_count: None,
-                    });
+                        Category::Toolchain,
+                        SafetyLevel::Safe,
+                        format!("Rustup {subdir} cache"),
+                    ));
                 }
             }
         }
@@ -84,8 +78,8 @@ impl CleanupRule for RustToolchainRule {
 ///
 /// Sources checked:
 /// 1. `rustup toolchain list` - all installed toolchains marked as default or active
-/// 2. `rust-toolchain.toml` / `rust-toolchain` files in known project roots
-/// 3. The global default toolchain
+/// 2. directory overrides set with `rustup override`
+/// 3. `rust-toolchain.toml` / `rust-toolchain` files in indexed projects
 fn collect_active_rust_toolchains(home: &std::path::Path) -> FxHashSet<String> {
     let mut active = FxHashSet::default();
 
@@ -116,62 +110,46 @@ fn collect_active_rust_toolchains(home: &std::path::Path) -> FxHashSet<String> {
         active.insert(name.to_owned());
     }
 
-    // Scan known project roots for rust-toolchain.toml files that pin specific channels.
-    // This prevents us from suggesting removal of a toolchain a project depends on.
-    let search_roots = ["Workspace", "Projects", "Developer", "Code", "src", "dev"];
-    for root in &search_roots {
-        let root_dir = home.join(root);
-        if !root_dir.exists() {
-            continue;
+    // `rustup override set` pins a directory without leaving a file in it.
+    let settings = std::fs::read_to_string(home.join(".rustup/settings.toml")).unwrap_or_default();
+    active.extend(overridden_toolchains(&settings));
+
+    // Projects that pin a channel need it whatever is active here.
+    let host = current_host_triple();
+    let index = project_index::current();
+    for filename in ["rust-toolchain.toml", "rust-toolchain"] {
+        for path in index.files_named(filename) {
+            if let Ok(content) = std::fs::read_to_string(&path)
+                && let Some(channel) = extract_toolchain_channel(&content)
+            {
+                // "nightly" is installed as "nightly-aarch64-apple-darwin".
+                if !host.is_empty() {
+                    active.insert(format!("{channel}-{host}"));
+                }
+                active.insert(channel);
+            }
         }
-        scan_project_toolchains(&root_dir, 0, &mut active);
     }
 
     active
 }
 
-/// Recursively scan for `rust-toolchain.toml` or `rust-toolchain` files
-/// up to a limited depth, extracting the channel they pin.
-fn scan_project_toolchains(dir: &std::path::Path, depth: u8, active: &mut FxHashSet<String>) {
-    if depth > 4 {
-        return;
-    }
-
-    // Check for rust-toolchain.toml or rust-toolchain in this dir
-    for filename in ["rust-toolchain.toml", "rust-toolchain"] {
-        let path = dir.join(filename);
-        if let Ok(content) = std::fs::read_to_string(&path)
-            && let Some(channel) = extract_toolchain_channel(&content)
-        {
-            // Resolve channel to installed toolchain name.
-            // "nightly" -> "nightly-aarch64-apple-darwin" on this host.
-            active.insert(channel.clone());
-            // Also insert with host triple appended
-            let host = current_host_triple();
-            if !host.is_empty() {
-                active.insert(format!("{channel}-{host}"));
-            }
-        }
-    }
-
-    // Recurse into subdirs, skipping heavy/irrelevant ones
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in read_dir.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        match name_str.as_ref() {
-            "node_modules" | "target" | ".git" | ".build" | "vendor" | "build" | "__pycache__"
-            | ".venv" | "venv" | ".tox" | "_build" | ".dart_tool" => continue,
-            _ => {}
-        }
-        scan_project_toolchains(&path, depth + 1, active);
-    }
+/// Toolchains named in the `[overrides]` table of rustup's `settings.toml`.
+fn overridden_toolchains(settings: &str) -> Vec<String> {
+    settings
+        .parse::<toml::Table>()
+        .ok()
+        .and_then(|table| {
+            Some(
+                table
+                    .get("overrides")?
+                    .as_table()?
+                    .values()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default()
 }
 
 /// Extract the toolchain channel from a rust-toolchain.toml or rust-toolchain file.
@@ -255,8 +233,7 @@ impl CleanupRule for MiseToolchainRule {
         // tool stub and running process that pins a version. Without its answer
         // nothing is offered.
         let prunable = cli_cache::get("mise_prunable")
-            .map(|r| prunable_mise_installs(&r.stdout, &installs_dir))
-            .unwrap_or_default();
+            .map_or_default(|r| prunable_mise_installs(&r.stdout, &installs_dir));
 
         for (tool_name, ver_name, ver_path) in prunable {
             // Skip symlinks (mise uses them for aliases like "latest", "lts", etc.)
@@ -268,17 +245,12 @@ impl CleanupRule for MiseToolchainRule {
                 continue;
             }
 
-            let size = walker::dir_size(&ver_path);
-            if size > 0 {
-                entries.push(ScannedEntry {
-                    path: ver_path,
-                    size,
-                    category: Category::Toolchain,
-                    safety: SafetyLevel::Caution,
-                    description: format!("mise {tool_name}: {ver_name}"),
-                    item_count: None,
-                });
-            }
+            entries.extend(ScannedEntry::measured(
+                ver_path,
+                Category::Toolchain,
+                SafetyLevel::Caution,
+                format!("mise {tool_name}: {ver_name}"),
+            ));
         }
 
         // mise cache and downloads
@@ -287,14 +259,13 @@ impl CleanupRule for MiseToolchainRule {
             if dir.exists() {
                 let size = walker::dir_size(&dir);
                 if size > 1024 {
-                    entries.push(ScannedEntry {
-                        path: dir,
+                    entries.push(ScannedEntry::new(
+                        dir,
                         size,
-                        category: Category::Toolchain,
-                        safety: SafetyLevel::Safe,
-                        description: format!("mise {subdir}"),
-                        item_count: None,
-                    });
+                        Category::Toolchain,
+                        SafetyLevel::Safe,
+                        format!("mise {subdir}"),
+                    ));
                 }
             }
         }
@@ -361,7 +332,7 @@ impl VersionManager<'_> {
 
         let mut pins = read_pins(&self.global_file);
         for file in self.project_files {
-            for path in project_index::PROJECT_INDEX.files_named(file) {
+            for path in project_index::current().files_named(file) {
                 pins.extend(read_pins(&path));
             }
         }
@@ -376,30 +347,25 @@ impl VersionManager<'_> {
             .into_iter()
             .filter(|(name, _)| !kept.contains(name))
             .filter_map(|(name, path)| {
-                let size = walker::dir_size(&path);
-                (size > 0).then(|| ScannedEntry {
+                ScannedEntry::measured(
                     path,
-                    size,
-                    category: Category::Toolchain,
-                    safety: SafetyLevel::Caution,
-                    description: format!("{}: {name}", self.label),
-                    item_count: None,
-                })
+                    Category::Toolchain,
+                    SafetyLevel::Caution,
+                    format!("{}: {name}", self.label),
+                )
             })
             .collect()
     }
 }
 
 fn read_pins(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .map(|text| {
-            text.lines()
-                .map(|line| line.split('#').next().unwrap_or_default().trim())
-                .filter(|pin| !pin.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    std::fs::read_to_string(path).map_or_default(|text| {
+        text.lines()
+            .map(|line| line.split('#').next().unwrap_or_default().trim())
+            .filter(|pin| !pin.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
 }
 
 fn bare(version: &str) -> &str {
@@ -580,17 +546,12 @@ impl CleanupRule for JavaVersionsRule {
                     continue;
                 }
 
-                let size = walker::dir_size(&path);
-                if size > 0 {
-                    entries.push(ScannedEntry {
-                        path,
-                        size,
-                        category: Category::Toolchain,
-                        safety: SafetyLevel::Caution,
-                        description: format!("Java: {name_str}"),
-                        item_count: None,
-                    });
-                }
+                entries.extend(ScannedEntry::measured(
+                    path,
+                    Category::Toolchain,
+                    SafetyLevel::Caution,
+                    format!("Java: {name_str}"),
+                ));
             }
         }
 
@@ -612,6 +573,16 @@ pub fn rules() -> Vec<Box<dyn CleanupRule>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_toolchain_set_with_rustup_override_is_in_use() {
+        let settings =
+            "version = \"12\"\n[overrides]\n\"/work/app\" = \"1.90.0-aarch64-apple-darwin\"\n";
+        assert_eq!(
+            overridden_toolchains(settings),
+            ["1.90.0-aarch64-apple-darwin"]
+        );
+    }
 
     #[test]
     fn only_versions_mise_calls_prunable_are_offered() {

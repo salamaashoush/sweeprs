@@ -9,9 +9,9 @@
 
 # sweeprs
 
-Fast disk cleanup TUI and CLI written in Rust. Supports macOS and Linux.
+Fast disk cleanup TUI and CLI written in Rust. Supports macOS, Linux and Windows.
 
-Scans your system for reclaimable disk space across 21 categories and 38 rule modules,
+Scans your system for reclaimable disk space across 23 categories,
 presents results in an interactive terminal UI or structured CLI output, and cleans up
 safely with dry-run by default.
 
@@ -20,13 +20,15 @@ safely with dry-run by default.
 ## Features
 
 - **Interactive TUI** -- tree-based browser with real-time scan progress, search/filter, and clipboard support
-- **22 scan categories** -- caches, build artifacts, dependencies, Docker, Homebrew, simulators, AI tools, LLM models, cloud CLIs, and more
-- **Safety levels** -- entries classified as Safe, Caution, or Danger with safe-only cleanup by default
+- **23 scan categories** -- caches, build artifacts, dependencies, Docker, Homebrew, simulators, AI tools, LLM models, cloud CLIs, and more
+- **Safety levels** -- entries classified as Safe, Caution, or Danger. Danger is what has no other copy, and only goes with `--all`
 - **Multi-category clean** -- clean multiple categories in one command: `sweeprs clean cache build deps --force`
 - **Default clean categories** -- configure which categories to clean by default so `sweeprs clean --force` does the right thing
 - **Glob filtering** -- `--filter` and `--exclude` patterns to narrow results by path
 - **Size filtering** -- `--min-size` to focus on large items
-- **Global excludes** -- configure paths to never touch in your config file
+- **Global excludes** -- paths to never touch, in the CLI, the TUI and the monitor alike. An excluded path protects what is in it and any directory that contains it
+- **Temp and agent scratch** -- looks inside `/tmp`, `$TMPDIR` and coding agents' scratch directories, so one running session does not hide the builds it left behind yesterday
+- **Leaves running programs alone** -- a cache in use loses its idle parts and keeps the ones a program has open; toolchains, projects and temp directories in use stay whole
 - **Readable output** -- each category lists its largest items with the rest summed into one line, columns fit the terminal width, and colour only goes to a terminal (`NO_COLOR` is honoured)
 - **Parallel scanning** -- rayon-powered concurrent rule execution; run `sweeprs scan` with `SWEEPRS_PROFILE=1` to print per-rule timings, slowest first
 - **Platform optimized** -- uses native OS primitives for fast scanning on each platform
@@ -34,7 +36,7 @@ safely with dry-run by default.
 - **Docker and Homebrew** -- detects and prunes containers, images, volumes, caches, and unneeded formulae
 - **Gitignore-aware** -- finds large directories ignored by git in your projects
 - **No double counting** -- overlapping findings from different rules are collapsed so the reported total is the space a clean actually returns
-- **Measured, not estimated** -- sizes come from allocated blocks (so a sparse disk image is not counted at its logical length), and `docker prune`, `brew cleanup` and `git gc` report back what they actually reclaimed
+- **Measured, not estimated** -- sizes come from allocated blocks, hard links and APFS clones count once and only when their last copy goes, the disk's free space is shown before and after, and `docker prune`, `brew cleanup` and `git gc` report back what they actually reclaimed
 - **LLM model detection** -- finds Ollama, HuggingFace, LM Studio, GPT4All, Jan AI, and llama.cpp caches
 - **Duplicate detection** -- XXH3-based file deduplication (opt-in)
 - **Background monitor** -- daemon that alerts when disk usage exceeds thresholds
@@ -144,7 +146,7 @@ sweeprs clean cache build deps browser --force
 # Clean everything (all categories)
 sweeprs clean all --force
 
-# Include Caution and Danger items (default: Safe only)
+# Include Danger items (default: Safe and Caution, see default_clean_safety)
 sweeprs clean all --force --all
 
 # Clean only matching entries
@@ -327,27 +329,27 @@ anything.
 
 | Category | CLI Arg | Safety | What it finds |
 |---|---|---|---|
-| Package Caches | `cache` | Safe | npm, yarn (incl. Berry), pnpm, bun, cargo, pip, go, maven, NuGet, bundler, neovim caches, Playwright/Puppeteer/Cypress/Electron browser downloads, node-gyp headers, golangci-lint, Carthage, CocoaPods |
-| Build Artifacts | `build` | Safe | Rust target/, Maven, Gradle, CMake outputs, Xcode (macOS), gitignored dirs, framework caches (.next, .nuxt, .svelte-kit, .astro, .turbo, .angular, .parcel-cache, .gradle, .cxx), git repack leftovers, `git gc` candidates |
+| Package Caches | `cache` | Safe | npm, Yarn, pnpm, Bun, Deno, Cargo, Go, pip, uv, Poetry, Maven, Gradle, NuGet, Composer, Dart, Zig, ccache, sccache, Bazel, Homebrew, Scoop and others; browsers that Playwright, Puppeteer and Cypress download. The Maven repository is Caution: `mvn install` puts your own builds there |
+| Build Artifacts | `build` | Safe | Rust `target/`, Maven, Gradle, Swift, CMake, Xcode, framework caches (.next, .nuxt, .turbo and others), git repack leftovers, `git gc` candidates. Directories a tool marked with `CACHEDIR.TAG` outside projects are Caution. Ignored directories that do not look like build output are Danger, and nothing git tracks is offered |
 | Installed Dependencies | `deps` | Safe | node_modules/, .venv/, vendor/, CocoaPods `Pods/`, Terraform providers |
 | Browser Caches | `browser` | Safe | Chrome, Firefox, Brave, Edge, Safari (macOS) caches |
 | IDE Caches | `ide` | Safe | VS Code, Cursor, JetBrains, Zed, Sublime, Xcode (macOS) caches, workspace state for deleted folders, `state.vscdb` rollback copies, aged local file history |
-| App Caches | `app-cache` | Safe | Slack, Spotify, Discord, Teams, Electron app caches (Local Storage and IndexedDB are Caution: removing them signs you out) |
+| App Caches | `app-cache` | Safe | Caches of every Chromium browser profile and Electron app, sandboxed app caches (macOS), Spotify, Teams, Zoom, Steam and others. Sign-ins and offline data are never offered |
 | Rust Toolchains | `toolchain` | Caution | Old rustup toolchains, Python/Node/Ruby versions, Conda environments |
-| Docker | `docker` | Caution | Images, containers, volumes, build cache |
+| Docker | `docker` | Caution | Images, stopped containers, build cache. Volumes, VM disks (Colima, Lima, Podman, WSL) are Danger: databases live there |
 | Log Files | `logs` | Caution | System logs in /var/log, diagnostic reports, ~/Library/Logs (macOS) |
-| Old Downloads | `downloads` | Caution | Downloads older than configurable age (default 90 days) |
-| macOS Specific | `macos` | Caution | QuickLook, Mail caches, Time Machine snapshots, Xcode archives |
-| Linux Specific | `linux` | Caution | systemd journal, pacman/apt/dnf caches, snap, flatpak, old kernels, Steam/Proton, AUR caches |
-| System Junk | `system-junk` | Caution | Temp files (/tmp, $TMPDIR), core dumps, font caches |
-| Mobile Backups | `mobile-backup` | Caution | iOS device backups, Xcode device support files |
-| LLM Models | `llm` | Caution | Ollama, HuggingFace, LM Studio, GPT4All, Jan AI, llama.cpp |
+| Old Downloads | `downloads` | Caution | What has been in Downloads longer than the configured age (default 30 days), counted from its arrival |
+| macOS Specific | `macos` | Caution | Time Machine local snapshots, Apple app caches. Xcode archives, message attachments and containers of removed apps are Danger |
+| Linux Specific | `linux` | Caution | systemd journal, pacman/apt/dnf caches, snap, flatpak. Old kernels and Wine/Proton prefixes are Danger |
+| System Junk | `system-junk` | Caution | Temp files idle for a day, app copies killed browsers leave behind, old installers in Downloads, core dumps, crash reports |
+| Mobile Backups | `mobile-backup` | Safe | Xcode device support files. iPhone and iPad backups are Danger |
+| LLM Models | `llm` | Caution | Ollama (per model, through `ollama rm`), Hugging Face, LM Studio, llama.cpp, Whisper, PyTorch hub, ModelScope, Kaggle, Jan, GPT4All. Chat histories of the apps are Danger |
 | Simulators | `simulator` | Caution | iOS simulator runtimes and devices, Android AVDs and system images |
 | AI Tools | `ai` | Caution | Superseded Claude Code versions, Claude Desktop VM, Claude/Cursor/Codex/Copilot caches and downloaded extensions |
-| AI Agent Sessions | `agent-sessions` | Danger | Transcripts, chat threads, rewind checkpoints, scratchpads and clean pushed worktrees from Claude Code, Codex, Cursor, Gemini CLI, Copilot CLI, Zed, opencode and other agents -- only once idle past the configured age |
-| Agent Leftovers | `agent-leftovers` | Caution | Directories Claude Code, Codex, Gemini CLI, Qwen Code, opencode, Cline and Roo Code sessions created in `~/.cache`, `$TMPDIR` and `/tmp`, attributed to the session from its record |
-| Trash | `trash` | Danger | Trash contents (~/.Trash on macOS, ~/.local/share/Trash on Linux) |
-| Large Files | `large-files` | Danger | Files over 500 MB (configurable) |
+| AI Agent Sessions | `agent-sessions` | Danger | Transcripts, chat threads, rewind checkpoints and clean pushed worktrees from Claude Code, Codex, Cursor, Gemini CLI, Copilot CLI, Zed, opencode and other agents -- only once idle past the configured age |
+| Agent Leftovers | `agent-leftovers` | Caution | Old scratch of coding agents in `/tmp` and `$TMPDIR`, and directories Claude Code, Codex, Gemini CLI, Qwen Code, opencode, Cline and Roo Code sessions created, attributed to the session from its record |
+| Trash | `trash` | Danger | Trash contents, on external disks too; the Recycle Bin on Windows |
+| Large Files | `large-files` | Danger | Files over 250 MB (configurable) |
 | Duplicates | `duplicates` | Danger | Identical files by content hash (disabled by default) |
 
 ### Additional Rule Modules
@@ -444,10 +446,17 @@ so you are told it is there without being able to delete it. Cleaning runs
 `git worktree remove`, which re-checks the tree and unregisters it from the
 repository.
 
-Session scratchpads (`/tmp/claude-<uid>/<project>/<session>/`, your own uid
-only, moved by `CLAUDE_CODE_TMPDIR` and on Linux by `$TMPDIR`) follow the
-transcripts: aged out on the same cutoff, or listed after a day
-when the session they belong to no longer exists.
+Scratch directories are under Agent Leftovers. Their layout changes between
+agent versions, so sweeprs does not rely on it. It judges each directory by what
+is in it:
+
+- nothing changed for `temp_age_hours` (24), no program has it open and none
+  listens on a socket in it: offered whole;
+- otherwise its parts are judged one by one;
+- build output (`CACHEDIR.TAG`, `target/`, `node_modules/`) needs one quiet hour;
+- a checkout in use gives up only its build output and dependencies;
+- scratch quiet for an hour but not a day is listed as Danger, to pick by hand;
+- anything of 1 GiB or more that is in use is listed as such and never cleaned.
 
 Dotfile roots are never named. `~/.claude`, `~/.codex` and `~/.cursor` also hold
 credentials, config, memories, rules and skills; only individual subdirectories
@@ -513,7 +522,7 @@ confirmBeforeDelete = true
 
 ```toml
 [general]
-confirm_before_delete = true    # Prompt before deletion in TUI
+confirm_before_delete = true    # Prompt before deletion in TUI (Danger items always prompt)
 cli_dry_run_default = true      # CLI clean is dry-run unless --force
 output_format = "table"         # "table" or "json"
 global_excludes = []            # Glob patterns to always exclude
@@ -521,20 +530,20 @@ global_excludes = []            # Glob patterns to always exclude
 # Default categories for `sweeprs clean` when no category is specified.
 # If empty, all enabled categories are used.
 # Example: ["cache", "build", "browser", "ide", "app-cache"]
-default_clean_categories = []
+default_clean_categories = ["cache", "build", "..."]  # see config.example.toml
 
 # Default safety level for `sweeprs clean` when --all is not passed.
 # "safe" = only Safe items, "caution" = Safe + Caution, "all" = everything
-default_clean_safety = "safe"
+default_clean_safety = "caution"
 
 [scan]
-max_depth = 10                  # Max directory traversal depth
 threads = 0                     # 0 = auto-detect CPU count
-follow_symlinks = false         # Follow symbolic links during scan
+project_roots = []              # Where projects are; default: Workspace, Projects, Developer, Code, src, dev
 
 [categories]
-download_age_days = 90          # Age threshold for old downloads
-large_file_threshold = 524288000  # 500 MB - threshold for large file detection
+download_age_days = 30          # Age threshold for old downloads
+temp_age_hours = 24             # Idle time after which temp files and agent scratch are offered
+large_file_threshold = 262144000  # 250 MB - threshold for large file detection
 large_file_dirs = ["~/Downloads", "~/Desktop"]
 enable_duplicates = false       # Duplicate detection is opt-in (CPU-intensive)
 duplicate_min_size = 1048576    # 1 MB - minimum size for duplicate scan
@@ -565,8 +574,9 @@ ai_tools = true
 
 [monitor]
 poll_interval_secs = 3600       # Check interval (1 hour)
-warning_threshold_percent = 85  # Warn at this disk usage %
-critical_threshold_percent = 95 # Critical alert at this %
+warning_threshold_percent = 80  # Warn at this disk usage %
+critical_threshold_percent = 90 # Critical alert at this %
+auto_clean = true               # Delete Safe items when the warning threshold is passed
 ```
 
 ### Recommended Config for Automated Cleanup
@@ -589,27 +599,27 @@ Use these names with `sweeprs scan --category` or `sweeprs clean`:
 
 | CLI Arg | Category |
 |---|---|
-| `cache` | Package Caches |
-| `build` | Build Artifacts |
+| `cache` | Package Caches | `cache` | Safe | npm, Yarn, pnpm, Bun, Deno, Cargo, Go, pip, uv, Poetry, Maven, Gradle, NuGet, Composer, Dart, Zig, ccache, sccache, Bazel, Homebrew, Scoop and others; browsers that Playwright, Puppeteer and Cypress download. The Maven repository is Caution: `mvn install` puts your own builds there |
+| `build` | Build Artifacts | `build` | Safe | Rust `target/`, Maven, Gradle, Swift, CMake, Xcode, framework caches (.next, .nuxt, .turbo and others), git repack leftovers, `git gc` candidates. Directories a tool marked with `CACHEDIR.TAG` outside projects are Caution. Ignored directories that do not look like build output are Danger, and nothing git tracks is offered |
 | `deps` | Installed Dependencies |
 | `browser` | Browser Caches |
 | `ide` | IDE Caches |
 | `toolchain` | Rust/Python/Node Toolchains |
-| `docker` | Docker |
+| `docker` | Docker | `docker` | Caution | Images, stopped containers, build cache. Volumes, VM disks (Colima, Lima, Podman, WSL) are Danger: databases live there |
 | `logs` | Log Files |
 | `trash` | Trash |
-| `downloads` | Old Downloads |
+| `downloads` | Old Downloads | `downloads` | Caution | What has been in Downloads longer than the configured age (default 30 days), counted from its arrival |
 | `large-files` | Large Files |
 | `duplicates` | Duplicates |
-| `macos` | macOS Specific |
-| `linux` | Linux Specific |
-| `app-cache` | App Caches |
-| `system-junk` | System Junk |
-| `mobile-backup` | Mobile Backups |
-| `llm` | LLM Models |
+| `macos` | macOS Specific | `macos` | Caution | Time Machine local snapshots, Apple app caches. Xcode archives, message attachments and containers of removed apps are Danger |
+| `linux` | Linux Specific | `linux` | Caution | systemd journal, pacman/apt/dnf caches, snap, flatpak. Old kernels and Wine/Proton prefixes are Danger |
+| `app-cache` | App Caches | `app-cache` | Safe | Caches of every Chromium browser profile and Electron app, sandboxed app caches (macOS), Spotify, Teams, Zoom, Steam and others. Sign-ins and offline data are never offered |
+| `system-junk` | System Junk | `system-junk` | Caution | Temp files idle for a day, app copies killed browsers leave behind, old installers in Downloads, core dumps, crash reports |
+| `mobile-backup` | Mobile Backups | `mobile-backup` | Safe | Xcode device support files. iPhone and iPad backups are Danger |
+| `llm` | LLM Models | `llm` | Caution | Ollama (per model, through `ollama rm`), Hugging Face, LM Studio, llama.cpp, Whisper, PyTorch hub, ModelScope, Kaggle, Jan, GPT4All. Chat histories of the apps are Danger |
 | `simulator` | Simulators |
 | `ai` | AI Tools |
-| `agent-leftovers` | Agent Leftovers |
+| `agent-leftovers` | Agent Leftovers | `agent-leftovers` | Caution | Old scratch of coding agents in `/tmp` and `$TMPDIR`, and directories Claude Code, Codex, Gemini CLI, Qwen Code, opencode, Cline and Roo Code sessions created, attributed to the session from its record |
 
 ## Architecture
 
@@ -623,57 +633,37 @@ src/
     app.rs           Application state, key handling, search/filter
     views/           Rendering: main tree view, confirm dialog, help bar
     tree.rs          Hierarchical data model for scan results
+  sys/               What differs between systems: sizes, sharing, ownership, processes
+    macos.rs         Directory listing with getattrlistbulk
+    unix.rs, windows.rs
   scanner/
-    mod.rs           Scan orchestration (single, multi-category, streaming)
-    entry.rs         ScannedEntry, Category, SafetyLevel types
-    walker.rs        Directory size calculation
-    bulk_stat.rs     macOS getattrlistbulk FFI
-    project_index.rs Shared project directory discovery (LazyLock)
-    cli_cache.rs     Parallel CLI command prefetch (rustup, node, docker, etc.)
+    mod.rs           Scan orchestration
+    tree.rs          What deleting a tree frees, remembered between scans
+    project_index.rs Projects and repositories, walked once per scan
+    cli_cache.rs     Output of docker, brew, simctl and others, fetched once per scan
   rules/
-    mod.rs           Rule engine, CleanupRule trait, cache_rule! macro
-    cache.rs         Package manager caches (npm, pip, cargo, go, maven, neovim, bundler)
-    build.rs         Build artifacts (target/, dist/, .next/, etc.)
-    gitignored.rs    Gitignore-aware directory detection
-    brew.rs          Homebrew cleanup/autoremove
-    docker.rs        Docker system prune
-    browser.rs       Browser caches
-    ide.rs           IDE/editor caches
-    app_cache.rs     Application caches (Slack, Spotify, Discord, etc.)
-    toolchain.rs     Rust, Python, Node version managers
-    logs.rs          Log files and system logs
-    downloads.rs     Old downloads
-    large_files.rs   Large file detection
-    duplicates.rs    XXH3-based duplicate detection
-    linux.rs         Linux-specific scanning (systemd, pacman/apt/dnf, snap, flatpak, Steam, kernels)
-    macos.rs         macOS-specific caches and data
-    system.rs        System temp files and junk
-    mobile.rs        Mobile device backups
-    trash.rs         Trash contents
-    llm.rs           LLM model storage (Ollama, HuggingFace, LM Studio, GPT4All, Jan AI)
-    ai_tools.rs      Claude Code versions, Claude Desktop VM, agent CLI caches and extensions
-    simulator.rs     iOS simulator runtimes/devices (simctl), Android AVDs and system images
-    conda.rs         Conda/Mamba environments and caches
-    android.rs       Android SDK and Gradle caches
-    pycache.rs       Python __pycache__ directories
-    containers.rs    Podman, Lima, Colima
-    cloud_cache.rs   Cloud CLI caches (gcloud, AWS, Terraform, Azure)
-  filter.rs          Glob and size filtering
-  cleaner.rs         Deletion logic with safety filtering and partial deletion tracking
+    mod.rs           CleanupRule trait, rule registry, overlap resolution
+    known_dirs.rs    One table of every cache known by name, for every system
+    temp.rs          Temp directories and agent scratch
+    tagged_caches.rs Directories marked with CACHEDIR.TAG
+    chromium.rs      Chromium browser and Electron app caches
+    ...              One file per remaining topic
+  cleaner.rs         Selection, confirmation and reporting
+  removal.rs         Deletes a tree past errors, and around files in use
+  guard.rs           What no rule may ever delete
+  in_use.rs          Which files, sockets and directories programs are using
+  virtual_entry.rs   Entries that stand for a command, such as `docker:Images`
+  filter.rs          Globs, sizes and excludes
   config.rs          TOML configuration with camelCase alias support
-  monitor/           Background disk usage daemon with stale PID detection
-  output.rs          CLI table and JSON output
-  platform.rs        Disk info (total/used/available)
-  util.rs            Helpers (tilde paths, human sizes)
+  monitor/           Background daemon (launchd, systemd, Task Scheduler)
 ```
 
 **Key design decisions:**
-- **LazyLock rule registry** -- all rules initialized once on first access
-- **rayon for outer parallelism** -- rules execute concurrently, inner walks are sequential (avoids VFS contention)
-- **Cache warming** -- `PROJECT_INDEX` and `CLI_CACHE` are initialized on dedicated OS threads before rayon dispatch to prevent thread pool starvation
+- **One directory reader** -- size measuring and temp discovery read directories through `sys::read_dir`, a bulk system call on macOS
+- **Shared answers per scan** -- the project index and command output are fetched once per scan, beside the rules, and dropped before the next
 - **Streaming scan updates** -- mpsc channel pushes results to TUI as each rule completes
 - **Synthetic paths** -- Docker and Homebrew entries use `docker:` / `brew:` path prefixes mapped to prune commands
-- **Safety-first** -- CLI cleanup only targets Safe entries by default, `--all` required for Caution/Danger
+- **Safety-first** -- Danger entries need `--all`; every delete passes `guard.rs`, whatever rule asked for it; an unattended clean that cannot tell which files are open deletes nothing
 - **Partial deletion tracking** -- cleaner measures actual freed bytes rather than assuming full entry size
 
 ## License

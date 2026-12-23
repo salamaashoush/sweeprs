@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+
+use crate::scanner::entry::SafetyLevel;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,10 +17,13 @@ pub struct Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
+    /// Ask before deleting in the TUI. Danger items are asked about regardless.
     #[serde(alias = "confirmBeforeDelete")]
     pub confirm_before_delete: bool,
+    /// Whether `clean` only lists what it would delete unless given `--force`.
     #[serde(alias = "cliDryRunDefault")]
     pub cli_dry_run_default: bool,
+    /// What `scan` prints: "table" or "json".
     #[serde(alias = "outputFormat")]
     pub output_format: String,
     #[serde(alias = "globalExcludes")]
@@ -43,14 +48,10 @@ pub struct GeneralConfig {
     pub archive_dir: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScanConfig {
-    #[serde(alias = "maxDepth")]
-    pub max_depth: usize,
     pub threads: usize,
-    #[serde(alias = "followSymlinks")]
-    pub follow_symlinks: bool,
     /// Project search roots for build/deps/gitignored scanning.
     /// Paths relative to home directory (e.g. "Workspace") or absolute.
     /// Defaults to: Workspace, Projects, Developer, Code, src, dev
@@ -74,6 +75,10 @@ pub struct CategoriesConfig {
     #[serde(alias = "duplicateDirs")]
     pub duplicate_dirs: Vec<String>,
     pub enabled: EnabledCategories,
+    /// A temp file or agent scratch directory is offered once nothing in it has
+    /// changed for this many hours (default: 24).
+    #[serde(alias = "tempAgeHours")]
+    pub temp_age_hours: u64,
     /// Days since last commit to consider a project stale (default: 90)
     #[serde(alias = "staleProjectDays")]
     pub stale_project_days: u64,
@@ -181,6 +186,7 @@ impl Default for GeneralConfig {
                     "logs".to_owned(),
                     "system-junk".to_owned(),
                     "stale-project".to_owned(),
+                    "agent-leftovers".to_owned(),
                     "docker".to_owned(),
                     "toolchain".to_owned(),
                     "trash".to_owned(),
@@ -205,17 +211,6 @@ impl Default for GeneralConfig {
     }
 }
 
-impl Default for ScanConfig {
-    fn default() -> Self {
-        Self {
-            max_depth: 10,
-            threads: 0,
-            follow_symlinks: false,
-            project_roots: Vec::new(),
-        }
-    }
-}
-
 impl Default for CategoriesConfig {
     fn default() -> Self {
         Self {
@@ -226,6 +221,7 @@ impl Default for CategoriesConfig {
             duplicate_min_size: 1_048_576,
             duplicate_dirs: Vec::new(),
             enabled: EnabledCategories::default(),
+            temp_age_hours: 24,
             stale_project_days: 60,
             git_gc_min_reclaim: 52_428_800, // 50 MB
             git_gc_timeout_secs: 300,
@@ -299,36 +295,60 @@ impl Config {
         let path = Self::config_path();
         if path.exists() {
             let contents = std::fs::read_to_string(&path)?;
-            let config: Self = toml::from_str(&contents)?;
+            let config: Self = toml::from_str(&contents)
+                .with_context(|| format!("invalid config {}", path.display()))?;
+            config
+                .validate()
+                .with_context(|| format!("invalid config {}", path.display()))?;
             Ok(config)
         } else {
             Ok(Self::default())
         }
     }
 
-    /// Load a per-project .sweeprsrc config and merge it with the global config.
-    /// Project config values override global config values.
-    #[allow(dead_code)]
-    pub fn load_with_project(project_dir: &Path) -> Result<Self> {
-        let mut config = Self::load()?;
-
-        let rc_path = project_dir.join(".sweeprsrc");
-        if rc_path.exists() {
-            let contents = std::fs::read_to_string(&rc_path)?;
-            let project_config: Self = toml::from_str(&contents)?;
-            // Merge: project overrides global for non-default values
-            if !project_config.general.global_excludes.is_empty() {
-                config
-                    .general
-                    .global_excludes
-                    .extend(project_config.general.global_excludes);
-            }
-            if !project_config.scan.project_roots.is_empty() {
-                config.scan.project_roots = project_config.scan.project_roots;
+    /// Reject what would otherwise be ignored in silence. A misspelled
+    /// category or a pattern that does not parse is a protection the user
+    /// believes is there.
+    fn validate(&self) -> Result<()> {
+        let lists = [
+            (
+                "default_clean_categories",
+                &self.general.default_clean_categories,
+            ),
+            (
+                "exclude_clean_categories",
+                &self.general.exclude_clean_categories,
+            ),
+            ("auto_clean_categories", &self.monitor.auto_clean_categories),
+        ];
+        for (list, names) in lists {
+            for name in names {
+                if Self::parse_category(name).is_none() {
+                    bail!("{list}: unknown category \"{name}\"; see `sweeprs categories`");
+                }
             }
         }
+        self.default_clean_level()?;
+        if !matches!(self.general.output_format.as_str(), "table" | "json") {
+            bail!(
+                "output_format: \"{}\" is not \"table\" or \"json\"",
+                self.general.output_format
+            );
+        }
+        crate::filter::PathExcludes::new(&self.general.global_excludes)?;
+        Ok(())
+    }
 
-        Ok(config)
+    /// The least safe level `clean` takes without `--all`.
+    pub fn default_clean_level(&self) -> Result<SafetyLevel> {
+        match self.general.default_clean_safety.as_str() {
+            "safe" => Ok(SafetyLevel::Safe),
+            "caution" => Ok(SafetyLevel::Caution),
+            "all" => Ok(SafetyLevel::Danger),
+            other => {
+                bail!("default_clean_safety: \"{other}\" is not \"safe\", \"caution\" or \"all\"")
+            }
+        }
     }
 
     pub fn save_default(path: &Path) -> Result<()> {
@@ -401,13 +421,9 @@ impl Config {
         }
     }
 
-    /// Get the default clean categories from config, or None if not configured (use all).
-    /// Applies `exclude_clean_categories` as a deny-list on top of the include list.
-    pub fn default_clean_categories(&self) -> Option<Vec<crate::scanner::entry::Category>> {
-        if self.general.default_clean_categories.is_empty() {
-            return None;
-        }
-
+    /// The categories a bare `clean` covers: the configured list, or every
+    /// category, minus `exclude_clean_categories` and disabled ones.
+    pub fn default_clean_categories(&self) -> Vec<crate::scanner::entry::Category> {
         // Parse the exclude list into a set for O(1) lookup
         let excludes: rustc_hash::FxHashSet<_> = self
             .general
@@ -416,14 +432,19 @@ impl Config {
             .filter_map(|s| Self::parse_category(s))
             .collect();
 
-        let cats: Vec<_> = self
-            .general
-            .default_clean_categories
-            .iter()
-            .filter_map(|s| Self::parse_category(s))
-            .filter(|cat| !excludes.contains(cat))
-            .collect();
-        if cats.is_empty() { None } else { Some(cats) }
+        let listed: Vec<_> = if self.general.default_clean_categories.is_empty() {
+            crate::scanner::entry::Category::ALL.to_vec()
+        } else {
+            self.general
+                .default_clean_categories
+                .iter()
+                .filter_map(|s| Self::parse_category(s))
+                .collect()
+        };
+        listed
+            .into_iter()
+            .filter(|cat| !excludes.contains(cat) && self.is_category_enabled(*cat))
+            .collect()
     }
 
     /// Get the auto-clean categories from config.
@@ -433,6 +454,10 @@ impl Config {
             .iter()
             .filter_map(|s| Self::parse_category(s))
             .collect()
+    }
+
+    pub fn temp_age(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.categories.temp_age_hours.max(1) * 3600)
     }
 
     pub fn git_gc_timeout(&self) -> std::time::Duration {
@@ -446,6 +471,60 @@ impl Config {
                 .join(stripped)
         } else {
             PathBuf::from(path)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::entry::Category;
+
+    fn parse(text: &str) -> Config {
+        toml::from_str(text).expect("toml")
+    }
+
+    #[test]
+    fn the_defaults_are_valid_and_never_take_danger_unasked() {
+        let config = Config::default();
+        config.validate().expect("valid");
+        assert!(config.default_clean_level().expect("level") < SafetyLevel::Danger);
+    }
+
+    #[test]
+    fn the_example_config_says_what_the_defaults_are() {
+        let example = parse(include_str!("../config.example.toml"));
+        example.validate().expect("valid");
+        assert_eq!(
+            toml::to_string(&example.categories).expect("toml"),
+            toml::to_string(&Config::default().categories).expect("toml")
+        );
+    }
+
+    #[test]
+    fn excluding_every_category_cleans_none_rather_than_all() {
+        let config = parse(
+            "[general]\ndefault_clean_categories = [\"trash\"]\nexclude_clean_categories = [\"trash\"]\n",
+        );
+        assert_eq!(config.default_clean_categories(), Vec::<Category>::new());
+    }
+
+    #[test]
+    fn a_disabled_category_is_not_cleaned_by_default() {
+        let config = parse("[categories.enabled]\ndocker = false\n");
+        let cats = config.default_clean_categories();
+        assert!(!cats.contains(&Category::Docker));
+        assert!(cats.contains(&Category::PackageCache));
+    }
+
+    #[test]
+    fn a_misspelled_protection_is_an_error() {
+        for text in [
+            "[general]\nexclude_clean_categories = [\"dokcer\"]\n",
+            "[general]\ndefault_clean_safety = \"Safe\"\n",
+            "[general]\nglobal_excludes = [\"/work/{app\"]\n",
+        ] {
+            assert!(parse(text).validate().is_err(), "{text}");
         }
     }
 }
