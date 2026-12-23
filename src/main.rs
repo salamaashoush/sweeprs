@@ -6,8 +6,10 @@ mod guard;
 mod history;
 mod in_use;
 mod journal;
+mod limits;
 mod monitor;
 mod output;
+mod owners;
 mod platform;
 mod process;
 mod removal;
@@ -60,7 +62,10 @@ enum Command {
         /// Load scan results from a JSON file instead of scanning
         #[arg(long)]
         load: Option<String>,
-        /// List every item instead of the largest per category
+        /// What to divide the listing by
+        #[arg(long, value_enum, default_value_t)]
+        by: owners::GroupBy,
+        /// List every item instead of the largest per group
         #[arg(short, long)]
         verbose: bool,
     },
@@ -102,7 +107,10 @@ enum Command {
         /// Directory to store archives (default: next to original)
         #[arg(long)]
         archive_dir: Option<String>,
-        /// List every item instead of the largest per category
+        /// What to divide the listing by
+        #[arg(long, value_enum, default_value_t)]
+        by: owners::GroupBy,
+        /// List every item instead of the largest per group
         #[arg(short, long)]
         verbose: bool,
         /// Only what this agent session left behind; `-` reads the session id
@@ -254,6 +262,7 @@ fn main() -> Result<()> {
             since,
             save,
             load,
+            by,
             verbose,
         }) => {
             let config = load_config(&exclude)?;
@@ -291,7 +300,13 @@ fn main() -> Result<()> {
             if json {
                 output::print_json(&result)?;
             } else {
-                output::print_table(&result, output::Detail::from_verbose(verbose), order);
+                let excesses = limits::exceeded(&config.limits, &result.entries);
+                output::print_table(
+                    &result,
+                    &excesses,
+                    output::Detail::from_verbose(verbose),
+                    output::Arrangement { by, order },
+                );
             }
         }
         Some(Command::Clean {
@@ -305,6 +320,7 @@ fn main() -> Result<()> {
             min_size,
             archive,
             archive_dir,
+            by,
             verbose,
             session,
         }) => {
@@ -378,6 +394,7 @@ fn main() -> Result<()> {
             let options = cleaner::CleanOptions {
                 dry_run: dry_run || (!force && config.general.cli_dry_run_default),
                 detail: output::Detail::from_verbose(verbose),
+                group_by: by,
                 skip_confirm: yes,
                 max_safety,
                 action,

@@ -194,12 +194,12 @@ fn render_category_row(
     let cat = &tree.categories[ci];
     let arrow = if cat.expanded { "▾" } else { "▸" };
     let check = check_box(tree.cached_category_check_state(ci));
-    let safety_color = theme::safety_color(cat.category.default_safety());
+    let safety_color = theme::safety_color(cat.safety);
 
     Row {
         prefix: format!(" {arrow} {check} "),
         prefix_style: Style::default().fg(theme::ACCENT),
-        name: &cat.category.to_string(),
+        name: &cat.title,
         name_style: Style::default().fg(theme::FG).bold(),
         keep_end: false,
         growth: cat.growth,

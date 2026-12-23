@@ -102,6 +102,8 @@ struct Offer {
     rebuildable: bool,
     /// Bytes its files occupy, whether or not other files share them.
     occupied: u64,
+    /// Of those, bytes in parts that are offered by themselves.
+    offered: u64,
     /// Some of those bytes stay while files elsewhere share them.
     shared: bool,
     level: SafetyLevel,
@@ -277,6 +279,7 @@ impl<'a> Surveyor<'a> {
                 idle: self.idle(own.activity.newest),
                 rebuildable,
                 occupied: own.activity.occupied,
+                offered: accounted,
                 shared: own.activity.shared,
                 level: SafetyLevel::Error,
             });
@@ -309,6 +312,7 @@ impl<'a> Surveyor<'a> {
             idle,
             rebuildable,
             occupied: own.activity.occupied,
+            offered: 0,
             shared: own.activity.shared,
             level,
         });
@@ -342,6 +346,7 @@ impl<'a> Surveyor<'a> {
             idle,
             rebuildable: false,
             occupied: 0,
+            offered: 0,
             shared: true,
             level: SafetyLevel::Caution,
         })
@@ -378,6 +383,8 @@ fn entries_in(surveyor: &Surveyor<'_>, root: &Root) -> Vec<ScannedEntry> {
         description,
         item_count,
         growth: None,
+        owner: crate::owners::Owner::default(),
+        in_use: 0,
     };
     let sized: Vec<(Offer, u64)> = surveyor
         .offers_in(root)
@@ -405,7 +412,9 @@ fn entries_in(surveyor: &Surveyor<'_>, root: &Root) -> Vec<ScannedEntry> {
                 root.label,
                 util::human_duration(offer.idle)
             );
-            entries.push(entry(offer.path, 0, offer.level, description, None));
+            let mut kept = entry(offer.path, 0, offer.level, description, None);
+            kept.in_use = offer.occupied - offer.offered;
+            entries.push(kept);
         } else if offer.occupied >= MIN_LISTED && !root.uniform {
             let description = describe(&offer, size, &root.label);
             entries.push(entry(offer.path, size, offer.level, description, None));
@@ -814,6 +823,14 @@ mod tests {
         assert!(surveyor.offers_in(&here(tmp.path())).is_empty());
 
         drop(listener);
+        // Another test starting a process holds a copy until that has begun.
+        let socket = tmp.path().join("d/ipc.sock");
+        for _ in 0..200 {
+            if sys::nothing_listens(&socket) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let nothing = OpenFiles::default();
         surveyor.open = Some(&nothing);
         assert_eq!(

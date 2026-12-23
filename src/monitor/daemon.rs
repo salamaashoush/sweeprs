@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use rustc_hash::FxHashMap;
 use sysinfo::Disks;
 
 use crate::cleaner;
@@ -39,6 +40,7 @@ pub fn run_loop(config: &Config, shutdown: &AtomicBool) {
     let mut last_warning_at: Option<Instant> = None;
     let mut last_critical_at: Option<Instant> = None;
     let mut last_auto_clean_at: Option<Instant> = None;
+    let mut told: FxHashMap<String, Instant> = FxHashMap::default();
 
     // Reuse a single Disks instance across poll cycles instead of reallocating each time.
     let mut disks = Disks::new_with_refreshed_list();
@@ -90,6 +92,10 @@ pub fn run_loop(config: &Config, shutdown: &AtomicBool) {
             }
         }
 
+        if !config.limits.is_empty() {
+            warn_about_limits(config, &mut told);
+        }
+
         // Sleep in small ticks so we can respond to shutdown quickly.
         let deadline = Instant::now() + poll_interval;
         while Instant::now() < deadline {
@@ -100,6 +106,20 @@ pub fn run_loop(config: &Config, shutdown: &AtomicBool) {
                 break;
             };
             std::thread::sleep(TICK.min(remaining));
+        }
+    }
+}
+
+/// Look for owners over a limit and say so, about each at most once in a while.
+fn warn_about_limits(config: &Config, told: &mut FxHashMap<String, Instant>) {
+    let result = crate::scanner::scan(config, None, None, false);
+    told.retain(|_, at| at.elapsed() < NOTIFICATION_COOLDOWN);
+    for excess in crate::limits::exceeded(&config.limits, &result.entries) {
+        eprintln!("[sweeprs monitor] Over limit: {}", excess.describe());
+        let whom = format!("{}:{}", excess.per.label(), excess.owner);
+        if let std::collections::hash_map::Entry::Vacant(first) = told.entry(whom) {
+            notify::send_notification("sweeprs: over limit", &excess.describe());
+            first.insert(Instant::now());
         }
     }
 }
@@ -140,6 +160,7 @@ fn run_auto_clean(config: &Config) {
     let options = cleaner::CleanOptions {
         dry_run: false,
         detail: crate::output::Detail::Compact,
+        group_by: crate::owners::GroupBy::default(),
         skip_confirm: true,
         max_safety: SafetyLevel::Safe,
         action: cleaner::CleanAction::Delete,

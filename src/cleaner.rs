@@ -14,9 +14,10 @@ use crate::config::Config;
 use crate::guard;
 use crate::in_use;
 use crate::journal;
-use crate::output;
+use crate::output::{self, Group};
+use crate::owners::GroupBy;
 use crate::rules::simulator;
-use crate::scanner::entry::{Category, Order, SafetyLevel, ScannedEntry};
+use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
 use crate::util;
 use crate::virtual_entry;
 
@@ -32,6 +33,7 @@ pub enum CleanAction {
 pub struct CleanOptions {
     pub dry_run: bool,
     pub detail: output::Detail,
+    pub group_by: GroupBy,
     pub skip_confirm: bool,
     /// Entries less safe than this are left out.
     pub max_safety: SafetyLevel,
@@ -62,9 +64,13 @@ pub fn clean(entries: &[ScannedEntry], options: &CleanOptions) -> Result<()> {
         return Ok(());
     }
 
-    let category_groups = output::group_by_category(filtered.iter().copied(), Order::Size);
+    let arrangement = output::Arrangement {
+        by: options.group_by,
+        ..output::Arrangement::default()
+    };
+    let groups = output::arrange(filtered.iter().copied(), arrangement);
     let total_size: u64 = filtered.iter().map(|e| e.size).sum();
-    print_clean_summary(&category_groups, &filtered, entries, options);
+    print_clean_summary(&groups, &filtered, entries, options);
 
     if options.dry_run {
         println!(
@@ -78,15 +84,12 @@ pub fn clean(entries: &[ScannedEntry], options: &CleanOptions) -> Result<()> {
     let (to_clean, clean_size) = if options.skip_confirm {
         (filtered, total_size)
     } else {
-        let choice = interactive_confirm(&category_groups)?;
+        let choice = interactive_confirm(&groups)?;
         if choice == Choice::Cancel {
             println!("{}", "Cancelled, nothing was deleted.".dim());
             return Ok(());
         }
-        let to_clean: Vec<&ScannedEntry> = filtered
-            .into_iter()
-            .filter(|e| choice.includes(e))
-            .collect();
+        let to_clean = choice.select(&groups);
         let to_clean = confirm_danger(to_clean)?;
         let size = to_clean.iter().map(|e| e.size).sum();
         (to_clean, size)
@@ -125,7 +128,7 @@ pub fn clean(entries: &[ScannedEntry], options: &CleanOptions) -> Result<()> {
 }
 
 fn print_clean_summary(
-    category_groups: &[(Category, Vec<&ScannedEntry>)],
+    groups: &[Group<'_>],
     filtered: &[&ScannedEntry],
     all_entries: &[ScannedEntry],
     options: &CleanOptions,
@@ -137,7 +140,7 @@ fn print_clean_summary(
     };
     println!("\n{}", heading.bold());
     output::print_listing(
-        category_groups,
+        groups,
         output::Listing {
             numbered: true,
             detail: options.detail,
@@ -146,7 +149,7 @@ fn print_clean_summary(
 
     println!();
     output::rule();
-    output::print_totals(filtered, category_groups.len(), "");
+    output::print_totals(filtered, (groups.len(), options.group_by), "");
 
     let held_back = held_back(all_entries, options.max_safety);
     if !held_back.is_empty() {
@@ -191,25 +194,33 @@ enum Choice {
     /// is not uniformly one level (a Safe category can hold a Caution entry),
     /// so "safe only" has to be decided per entry.
     UpTo(SafetyLevel),
-    Categories(rustc_hash::FxHashSet<Category>),
+    /// Every entry of the listed groups with these numbers, from zero.
+    Groups(std::collections::BTreeSet<usize>),
 }
 
 impl Choice {
-    fn includes(&self, entry: &ScannedEntry) -> bool {
-        match self {
-            Self::Cancel => false,
-            Self::Everything => true,
-            Self::UpTo(level) => entry.safety <= *level,
-            Self::Categories(categories) => categories.contains(&entry.category),
-        }
+    /// The entries of `groups` this choice takes.
+    fn select<'a>(&self, groups: &[Group<'a>]) -> Vec<&'a ScannedEntry> {
+        groups
+            .iter()
+            .enumerate()
+            .flat_map(|(number, group)| group.entries.iter().map(move |e| (number, *e)))
+            .filter(|(number, entry)| match self {
+                Self::Cancel => false,
+                Self::Everything => true,
+                Self::UpTo(level) => entry.safety <= *level,
+                Self::Groups(numbers) => numbers.contains(number),
+            })
+            .map(|(_, entry)| entry)
+            .collect()
     }
 }
 
-/// Parse a prompt answer against the numbered categories.
+/// Parse a prompt answer against the numbered groups.
 ///
 /// Accepts `y`/`a`/`all`, `n`/`q` (or nothing), `s`/`safe`, `c`/`caution`,
-/// and category numbers as a list and ranges (`1,3-5,7`).
-fn parse_choice(input: &str, category_groups: &[(Category, Vec<&ScannedEntry>)]) -> Choice {
+/// and group numbers as a list and ranges (`1,3-5,7`).
+fn parse_choice(input: &str, groups: &[Group<'_>]) -> Choice {
     let input = input.trim().to_lowercase();
     match input.as_str() {
         "" | "n" | "no" | "q" => return Choice::Cancel,
@@ -219,8 +230,8 @@ fn parse_choice(input: &str, category_groups: &[(Category, Vec<&ScannedEntry>)])
         _ => {}
     }
 
-    let count = category_groups.len();
-    let mut selected = rustc_hash::FxHashSet::default();
+    let count = groups.len();
+    let mut selected = std::collections::BTreeSet::new();
     for part in input.split(',').map(str::trim) {
         let range: Option<(usize, usize)> = match part.split_once('-') {
             Some((start, end)) => start.trim().parse().ok().zip(end.trim().parse().ok()),
@@ -228,14 +239,14 @@ fn parse_choice(input: &str, category_groups: &[(Category, Vec<&ScannedEntry>)])
         };
         let Some((start, end)) = range else { continue };
         for number in start.max(1)..=end.min(count) {
-            selected.insert(category_groups[number - 1].0);
+            selected.insert(number - 1);
         }
     }
 
     if selected.is_empty() {
         Choice::Cancel
     } else {
-        Choice::Categories(selected)
+        Choice::Groups(selected)
     }
 }
 
@@ -248,7 +259,7 @@ fn ask(question: &str) -> Result<String> {
 }
 
 /// Ask which of the listed entries to clean.
-fn interactive_confirm(category_groups: &[(Category, Vec<&ScannedEntry>)]) -> Result<Choice> {
+fn interactive_confirm(groups: &[Group<'_>]) -> Result<Choice> {
     let choices = [
         ("y", "everything"),
         ("s", "safe only"),
@@ -266,7 +277,7 @@ fn interactive_confirm(category_groups: &[(Category, Vec<&ScannedEntry>)]) -> Re
             .join("   ")
     );
     let answer = ask("")?;
-    let choice = parse_choice(&answer, category_groups);
+    let choice = parse_choice(&answer, groups);
     if choice == Choice::Cancel && !matches!(answer.as_str(), "" | "n" | "no" | "q") {
         println!("{}", "No valid selection.".yellow());
     }
@@ -914,6 +925,8 @@ mod tests {
             description: String::new(),
             item_count: None,
             growth: None,
+            owner: crate::owners::Owner::default(),
+            in_use: 0,
         }
     }
 
@@ -945,45 +958,64 @@ mod tests {
         assert!(!cache.exists());
     }
 
-    #[test]
-    fn safe_only_is_decided_per_entry_not_per_category() {
-        // A Safe category holding a Caution entry, and a Caution category
-        // holding a Safe one.
-        let build_caution = listed(Category::BuildArtifact, SafetyLevel::Caution);
-        let build_safe = listed(Category::BuildArtifact, SafetyLevel::Safe);
-        let sim_safe = listed(Category::Simulator, SafetyLevel::Safe);
-        let sim_danger = listed(Category::Simulator, SafetyLevel::Danger);
-        let groups = vec![
-            (Category::BuildArtifact, vec![&build_safe, &build_caution]),
-            (Category::Simulator, vec![&sim_safe, &sim_danger]),
-        ];
+    fn group<'a>(title: &str, entries: &[&'a ScannedEntry]) -> Group<'a> {
+        Group {
+            title: title.to_owned(),
+            entries: entries.to_vec(),
+        }
+    }
 
-        let safe = parse_choice("s", &groups);
-        assert!(safe.includes(&build_safe) && safe.includes(&sim_safe));
-        assert!(!safe.includes(&build_caution));
-
-        let caution = parse_choice(" C ", &groups);
-        assert!(caution.includes(&build_caution));
-        assert!(!caution.includes(&sim_danger));
+    fn chosen(answer: &str, groups: &[Group<'_>]) -> Vec<(Category, SafetyLevel)> {
+        let entries = parse_choice(answer, groups).select(groups);
+        entries.iter().map(|e| (e.category, e.safety)).collect()
     }
 
     #[test]
-    fn numbers_and_ranges_select_categories_and_ignore_what_is_out_of_range() {
-        let a = listed(Category::BuildArtifact, SafetyLevel::Safe);
-        let b = listed(Category::Simulator, SafetyLevel::Caution);
-        let c = listed(Category::Docker, SafetyLevel::Caution);
-        let groups = vec![
-            (Category::BuildArtifact, vec![&a]),
-            (Category::Simulator, vec![&b]),
-            (Category::Docker, vec![&c]),
-        ];
+    fn safe_only_is_decided_per_entry_not_per_group() {
+        use Category::{BuildArtifact, Simulator};
+        use SafetyLevel::{Caution, Danger, Safe};
 
-        let choice = parse_choice("1, 3-9", &groups);
-        assert!(choice.includes(&a) && choice.includes(&c));
-        assert!(!choice.includes(&b));
+        let build = [listed(BuildArtifact, Safe), listed(BuildArtifact, Caution)];
+        let sim = [listed(Simulator, Safe), listed(Simulator, Danger)];
+        let groups = [
+            group("Build", &[&build[0], &build[1]]),
+            group("Simulators", &[&sim[0], &sim[1]]),
+        ];
+        assert_eq!(
+            chosen("s", &groups),
+            [(BuildArtifact, Safe), (Simulator, Safe)]
+        );
+        assert_eq!(
+            chosen(" C ", &groups),
+            [
+                (BuildArtifact, Safe),
+                (BuildArtifact, Caution),
+                (Simulator, Safe)
+            ]
+        );
+    }
+
+    #[test]
+    fn numbers_and_ranges_select_groups_and_ignore_what_is_out_of_range() {
+        use Category::{BuildArtifact, Docker, Simulator};
+
+        let entries = [BuildArtifact, Simulator, Docker].map(|c| listed(c, SafetyLevel::Safe));
+        let groups = [
+            group("one", &[&entries[0]]),
+            group("two", &[&entries[1]]),
+            group("three", &[&entries[2]]),
+        ];
+        let categories = |answer: &str| -> Vec<Category> {
+            chosen(answer, &groups)
+                .into_iter()
+                .map(|(c, _)| c)
+                .collect()
+        };
+        assert_eq!(categories("1, 3-9"), [BuildArtifact, Docker]);
+        assert_eq!(categories("2"), [Simulator]);
         assert_eq!(parse_choice("0,42,x", &groups), Choice::Cancel);
         assert_eq!(parse_choice("", &groups), Choice::Cancel);
-        assert_eq!(parse_choice("all", &groups), Choice::Everything);
+        assert_eq!(categories("all").len(), 3);
     }
 
     #[test]

@@ -136,6 +136,8 @@ impl Unit {
 #[derive(Default)]
 struct Parsed {
     id: Option<String>,
+    cwd: Option<PathBuf>,
+    scratch: FxHashMap<PathBuf, u64>,
     title: Option<String>,
     created: FxHashMap<PathBuf, u64>,
 }
@@ -150,6 +152,8 @@ impl Parsed {
             }),
             title: self.title,
             last_active,
+            cwd: self.cwd,
+            scratch: self.scratch.into_iter().collect(),
             created: self
                 .created
                 .into_iter()
@@ -244,9 +248,10 @@ fn read_json(path: &Path) -> Option<Value> {
 /// The JSON lines of `path` that contain any of `markers`; a record runs to
 /// gigabytes of request bodies, and only a few kinds of line matter.
 fn json_lines(path: &Path, markers: &[&str]) -> Vec<Value> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
+    json_lines_in(&std::fs::read(path).unwrap_or_default(), markers)
+}
+
+fn json_lines_in(bytes: &[u8], markers: &[&str]) -> Vec<Value> {
     let finders: Vec<_> = markers
         .iter()
         .map(|m| memchr::memmem::Finder::new(m.as_bytes()))
@@ -512,13 +517,16 @@ pub fn name_untitled(sessions: &mut [Session]) {
 /// and `{"type":"ai-title","aiTitle"}`.
 fn parse_claude(path: &Path, bases: &[PathBuf]) -> Parsed {
     let mut parsed = Parsed::default();
-    let records = json_lines(path, &["\"ai-title\"", "\"tool_use\""]);
+    let bytes = std::fs::read(path).unwrap_or_default();
+    parsed.scratch = claude_scratch(&bytes);
+    let records = json_lines_in(&bytes, &["\"ai-title\"", "\"tool_use\""]);
     let mut recorder = Recorder {
         bases,
         parsed: &mut parsed,
     };
     let mut id = None;
     let mut title = None;
+    let mut started_in = None;
     for record in &records {
         if id.is_none() {
             id = str_of(record, "/sessionId").map(str::to_owned);
@@ -529,6 +537,9 @@ fn parse_claude(path: &Path, bases: &[PathBuf]) -> Parsed {
         }
         let at = iso_secs(record.get("timestamp"));
         let cwd = str_of(record, "/cwd").map(PathBuf::from);
+        if started_in.is_none() {
+            started_in.clone_from(&cwd);
+        }
         let Some(blocks) = record.pointer("/message/content").and_then(Value::as_array) else {
             continue;
         };
@@ -553,7 +564,48 @@ fn parse_claude(path: &Path, bases: &[PathBuf]) -> Parsed {
     }
     parsed.id = id;
     parsed.title = title;
+    parsed.cwd = started_in;
     parsed
+}
+
+/// Scratch directories named in a Claude Code record: `<tmp>/claude-<uid>/s/<n>`
+/// since 2.1.3xx. Before that the directory is named after the session itself.
+fn claude_scratch(record: &[u8]) -> FxHashMap<PathBuf, u64> {
+    let corner = b"/claude-";
+    let mut found = FxHashMap::default();
+    for at in memchr::memmem::find_iter(record, corner) {
+        let rest = &record[at + corner.len()..];
+        let digits = |bytes: &[u8]| bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        let uid = digits(rest);
+        let Some(after) = rest[uid..].strip_prefix(b"/s/") else {
+            continue;
+        };
+        let name = digits(after);
+        if uid == 0 || name == 0 {
+            continue;
+        }
+        let end = at + corner.len() + uid + 3 + name;
+        // The temporary directory it is in: back to where the path starts.
+        let start = record[..at]
+            .iter()
+            .rposition(|b| !(b.is_ascii_alphanumeric() || b"/_.-+".contains(b)))
+            .map_or(0, |p| p + 1);
+        if record.get(start) == Some(&b'/')
+            && let Ok(path) = std::str::from_utf8(&record[start..end])
+        {
+            let path = Path::new(path);
+            let path = path
+                .strip_prefix("/tmp")
+                .ok()
+                .filter(|_| cfg!(target_os = "macos"))
+                .map_or_else(
+                    || path.to_path_buf(),
+                    |rest| Path::new("/private/tmp").join(rest),
+                );
+            *found.entry(path).or_default() += 1;
+        }
+    }
+    found
 }
 
 /// Codex rollouts: `{"timestamp","type":<tag>,"payload":{...}}`. Before the
@@ -632,6 +684,7 @@ fn parse_codex(path: &Path, bases: &[PathBuf]) -> Parsed {
             _ => {}
         }
     }
+    parsed.cwd.clone_from(&cwd);
     parsed.id = id;
     parsed.title = title;
     parsed
@@ -1136,6 +1189,20 @@ fn cline_commands(input: &Value) -> Vec<String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_directories_are_counted_wherever_a_record_names_them() {
+        let record = br#"{"command":"cd /private/tmp/claude-501/s/123/scratchpad && ls /private/tmp/claude-501/s/123","x":"/private/tmp/claude-501/-Users-me/abc /tmp/claude-ffs-1.txt \"/tmp/claude-501/s/9\""}"#;
+        let found = claude_scratch(record);
+        let tmp = if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        };
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[Path::new("/private/tmp/claude-501/s/123")], 2);
+        assert_eq!(found[&Path::new(tmp).join("claude-501/s/9")], 1);
+    }
 
     fn bases() -> Vec<PathBuf> {
         vec![PathBuf::from("/tmp")]

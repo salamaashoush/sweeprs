@@ -4,6 +4,8 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+use crate::owners::Owner;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
@@ -212,6 +214,11 @@ pub struct ScannedEntry {
     /// when it shrank. `None` when nothing is known of it from then.
     #[serde(default)]
     pub growth: Option<i64>,
+    #[serde(default)]
+    pub owner: Owner,
+    /// Bytes it holds that a clean leaves alone, being in use.
+    #[serde(default)]
+    pub in_use: u64,
 }
 
 impl ScannedEntry {
@@ -230,6 +237,8 @@ impl ScannedEntry {
             description: description.into(),
             item_count: None,
             growth: None,
+            owner: Owner::default(),
+            in_use: 0,
         }
     }
 

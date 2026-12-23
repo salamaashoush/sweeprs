@@ -5,6 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::output;
+use crate::owners::GroupBy;
 use crate::scanner::entry::SafetyLevel;
 use crate::tui::app::App;
 use crate::tui::theme;
@@ -205,7 +206,7 @@ fn category_detail(tree: &Tree, ci: usize, total: u64, width: usize) -> Vec<Line
         0.0
     };
 
-    let mut lines = title(&cat.category.to_string());
+    let mut lines = title(&cat.title);
     lines.push(fact(
         "Size",
         plain(format!(
@@ -234,7 +235,7 @@ fn group_detail(tree: &Tree, ci: usize, gi: usize, width: usize) -> Vec<Line<'st
     ));
     lines.push(fact(
         "Category",
-        Span::styled(cat.category.to_string(), Style::default().fg(theme::FG)),
+        Span::styled(cat.title.clone(), Style::default().fg(theme::FG)),
     ));
     lines.extend(safety_lines(group.entries.iter(), width));
     match group.entries.as_slice() {
@@ -249,6 +250,20 @@ fn entry_detail(tree: &Tree, ci: usize, gi: usize, ei: usize, width: usize) -> V
 
     let mut lines = title(&entry.description);
     lines.push(fact("Size", plain(util::human_size(entry.size))));
+    let growth = output::growth_label(entry.growth);
+    if !growth.is_empty() {
+        let color = theme::growth_color(entry.growth);
+        lines.push(fact("Growth", Span::styled(growth, color)));
+    }
+    if entry.in_use > 0 {
+        lines.push(fact("In use", plain(util::human_size(entry.in_use))));
+    }
+    for (label, by) in [("Project", GroupBy::Project), ("Session", GroupBy::Session)] {
+        if let Some(owner) = by.owner_of(entry) {
+            let owner = output::truncate_title(&owner, width.saturating_sub(LABEL_COL));
+            lines.push(fact(label, plain(owner)));
+        }
+    }
     if let Some(count) = entry.item_count {
         lines.push(fact(
             "Contains",

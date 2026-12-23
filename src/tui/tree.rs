@@ -4,7 +4,9 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 use rustc_hash::FxHashSet;
 
-use crate::scanner::entry::{Category, Order, SafetyLevel, ScanResult, ScannedEntry};
+use crate::output::{self, Arrangement};
+use crate::owners::GroupBy;
+use crate::scanner::entry::{SafetyLevel, ScanResult, ScannedEntry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckState {
@@ -14,7 +16,9 @@ pub enum CheckState {
 }
 
 pub struct CategoryNode {
-    pub category: Category,
+    /// What the tree is divided by: a category, or an owner.
+    pub title: String,
+    pub safety: SafetyLevel,
     pub groups: Vec<GroupNode>,
     pub expanded: bool,
     pub hidden: bool,
@@ -34,15 +38,18 @@ pub struct GroupNode {
 }
 
 pub struct EntryNode {
-    pub path: PathBuf,
-    pub size: u64,
-    pub safety: SafetyLevel,
-    pub description: String,
-    pub item_count: Option<usize>,
-    pub growth: Option<i64>,
+    pub entry: ScannedEntry,
     pub checked: bool,
-    /// Pre-lowercased "path + description" for fast search filtering.
+    /// Pre-lowercased path, description and owner for fast search filtering.
     search_text: String,
+}
+
+impl std::ops::Deref for EntryNode {
+    type Target = ScannedEntry;
+
+    fn deref(&self) -> &ScannedEntry {
+        &self.entry
+    }
 }
 
 impl EntryNode {
@@ -77,16 +84,16 @@ pub enum RowRef {
 #[derive(Debug, Default)]
 pub struct TreeState {
     checked: FxHashSet<PathBuf>,
-    collapsed: FxHashSet<Category>,
-    expanded: FxHashSet<(Category, String)>,
+    collapsed: FxHashSet<String>,
+    expanded: FxHashSet<(String, String)>,
 }
 
 /// A row named by what it shows, for finding the same row after a rebuild.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowKey {
-    Category(Category),
-    Group(Category, String),
-    Entry(Category, String, PathBuf),
+    Category(String),
+    Group(String, String),
+    Entry(String, String, PathBuf),
 }
 
 impl RowKey {
@@ -94,8 +101,8 @@ impl RowKey {
     fn parent(&self) -> Option<Self> {
         match self {
             Self::Category(_) => None,
-            Self::Group(category, _) => Some(Self::Category(*category)),
-            Self::Entry(category, group, _) => Some(Self::Group(*category, group.clone())),
+            Self::Group(category, _) => Some(Self::Category(category.clone())),
+            Self::Entry(category, group, _) => Some(Self::Group(category.clone(), group.clone())),
         }
     }
 }
@@ -106,15 +113,11 @@ fn total_growth(parts: impl Iterator<Item = Option<i64>>) -> Option<i64> {
 }
 
 impl Tree {
-    pub fn from_scan_result(result: &ScanResult, order: Order) -> Self {
-        let mut by_category: IndexMap<Category, Vec<&ScannedEntry>> = IndexMap::new();
-        for entry in &result.entries {
-            by_category.entry(entry.category).or_default().push(entry);
-        }
-
-        let mut categories: Vec<CategoryNode> = by_category
+    pub fn from_scan_result(result: &ScanResult, arrangement: Arrangement) -> Self {
+        let order = arrangement.order;
+        let categories: Vec<CategoryNode> = output::arrange(&result.entries, arrangement)
             .into_iter()
-            .map(|(category, entries)| {
+            .map(|output::Group { title, entries }| {
                 let total_size: u64 = entries.iter().map(|e| e.size).sum();
                 let entry_count = entries.len();
 
@@ -137,30 +140,17 @@ impl Tree {
                         let mut entry_nodes: Vec<EntryNode> = group_entries
                             .into_iter()
                             .map(|e| {
-                                // Pre-compute lowercased search text once at build time
-                                let path_str = e.path.display().to_string();
-                                let mut search_text =
-                                    String::with_capacity(path_str.len() + 1 + e.description.len());
-                                for c in path_str.chars() {
-                                    for lc in c.to_lowercase() {
-                                        search_text.push(lc);
-                                    }
-                                }
-                                search_text.push('\0');
-                                for c in e.description.chars() {
-                                    for lc in c.to_lowercase() {
-                                        search_text.push(lc);
-                                    }
-                                }
+                                let owner = [GroupBy::Project, GroupBy::Session]
+                                    .iter()
+                                    .filter_map(|by| by.owner_of(e))
+                                    .collect::<Vec<_>>()
+                                    .join("\0");
+                                let path = e.path.display();
                                 EntryNode {
-                                    path: e.path.clone(),
-                                    size: e.size,
-                                    safety: e.safety,
-                                    description: e.description.clone(),
-                                    item_count: e.item_count,
-                                    growth: e.growth,
+                                    search_text: format!("{path}\0{}\0{owner}", e.description)
+                                        .to_lowercase(),
+                                    entry: e.clone(),
                                     checked: false,
-                                    search_text,
                                 }
                             })
                             .collect();
@@ -182,7 +172,12 @@ impl Tree {
                 groups.sort_by_key(|g| std::cmp::Reverse(order.weight(g.total_size, g.growth)));
 
                 CategoryNode {
-                    category,
+                    title,
+                    safety: groups
+                        .iter()
+                        .map(|g| g.safety)
+                        .max()
+                        .unwrap_or(SafetyLevel::Safe),
                     growth: total_growth(groups.iter().map(|g| g.growth)),
                     groups,
                     expanded: true,
@@ -192,8 +187,6 @@ impl Tree {
                 }
             })
             .collect();
-
-        categories.sort_by_key(|c| std::cmp::Reverse(order.weight(c.total_size, c.growth)));
 
         Self {
             categories,
@@ -243,11 +236,13 @@ impl Tree {
         let mut state = TreeState::default();
         for cat in &self.categories {
             if !cat.expanded {
-                state.collapsed.insert(cat.category);
+                state.collapsed.insert(cat.title.clone());
             }
             for group in &cat.groups {
                 if group.expanded {
-                    state.expanded.insert((cat.category, group.name.clone()));
+                    state
+                        .expanded
+                        .insert((cat.title.clone(), group.name.clone()));
                 }
                 state.checked.extend(
                     group
@@ -265,9 +260,11 @@ impl Tree {
     /// longer exist simply stay unselected.
     pub fn restore(&mut self, state: &TreeState) {
         for cat in &mut self.categories {
-            cat.expanded = !state.collapsed.contains(&cat.category);
+            cat.expanded = !state.collapsed.contains(&cat.title);
             for group in &mut cat.groups {
-                group.expanded = state.expanded.contains(&(cat.category, group.name.clone()));
+                group.expanded = state
+                    .expanded
+                    .contains(&(cat.title.clone(), group.name.clone()));
                 for entry in &mut group.entries {
                     entry.checked = entry.selectable() && state.checked.contains(&entry.path);
                 }
@@ -279,16 +276,16 @@ impl Tree {
 
     pub fn row_key(&self, row: RowRef) -> RowKey {
         match row {
-            RowRef::Category(ci) => RowKey::Category(self.categories[ci].category),
+            RowRef::Category(ci) => RowKey::Category(self.categories[ci].title.clone()),
             RowRef::Group(ci, gi) => {
                 let cat = &self.categories[ci];
-                RowKey::Group(cat.category, cat.groups[gi].name.clone())
+                RowKey::Group(cat.title.clone(), cat.groups[gi].name.clone())
             }
             RowRef::Entry(ci, gi, ei) => {
                 let cat = &self.categories[ci];
                 let group = &cat.groups[gi];
                 RowKey::Entry(
-                    cat.category,
+                    cat.title.clone(),
                     group.name.clone(),
                     group.entries[ei].path.clone(),
                 )
@@ -470,15 +467,7 @@ impl Tree {
             for group in &cat.groups {
                 for entry in &group.entries {
                     if entry.checked && entry.selectable() {
-                        result.push(ScannedEntry {
-                            path: entry.path.clone(),
-                            size: entry.size,
-                            category: cat.category,
-                            safety: entry.safety,
-                            description: entry.description.clone(),
-                            item_count: entry.item_count,
-                            growth: entry.growth,
-                        });
+                        result.push(entry.entry.clone());
                     }
                 }
             }
@@ -580,6 +569,7 @@ fn compute_category_check_state_from_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scanner::entry::{Category, Order};
 
     fn entry(path: &str, safety: SafetyLevel) -> ScannedEntry {
         ScannedEntry {
@@ -590,6 +580,8 @@ mod tests {
             description: "Agent worktrees".to_owned(),
             item_count: None,
             growth: None,
+            owner: crate::owners::Owner::default(),
+            in_use: 0,
         }
     }
 
@@ -610,7 +602,13 @@ mod tests {
             ..ScanResult::default()
         };
         let first = |order| {
-            let tree = Tree::from_scan_result(&result, order);
+            let tree = Tree::from_scan_result(
+                &result,
+                Arrangement {
+                    order,
+                    ..Arrangement::default()
+                },
+            );
             let group = &tree.categories[0].groups[0];
             (group.name.clone(), group.growth)
         };
@@ -636,7 +634,7 @@ mod tests {
                 scanned_at: None,
                 compared_with: None,
             },
-            Order::Size,
+            Arrangement::default(),
         );
         tree.apply_search_filter("rust");
         tree.toggle(RowRef::Category(0));
@@ -662,7 +660,7 @@ mod tests {
             scanned_at: None,
             compared_with: None,
         };
-        let mut tree = Tree::from_scan_result(&result, Order::Size);
+        let mut tree = Tree::from_scan_result(&result, Arrangement::default());
 
         tree.toggle(RowRef::Category(0));
         let selected = tree.selected_entries();
@@ -702,6 +700,8 @@ mod tests {
             description: description.to_owned(),
             item_count: None,
             growth: None,
+            owner: crate::owners::Owner::default(),
+            in_use: 0,
         }
     }
 
@@ -712,17 +712,23 @@ mod tests {
             cache("/home/me/.cache/pip", "pip cache", 20),
             entry("/home/me/.cursor/worktrees/app/wip", SafetyLevel::Danger),
         ]);
-        let mut tree = Tree::from_scan_result(&before, Order::Size);
-        let npm = tree.find_row(&RowKey::Group(Category::PackageCache, "npm cache".into()));
+        let mut tree = Tree::from_scan_result(&before, Arrangement::default());
+        let npm = tree.find_row(&RowKey::Group(
+            Category::PackageCache.to_string(),
+            "npm cache".into(),
+        ));
         let row = tree.visible_rows()[npm.expect("npm row")];
         tree.toggle(row);
         let agents = tree
-            .find_row(&RowKey::Category(Category::AgentSession))
+            .find_row(&RowKey::Category(Category::AgentSession.to_string()))
             .expect("agent row");
         let row = tree.visible_rows()[agents];
         tree.collapse(row);
         let pip = tree
-            .find_row(&RowKey::Group(Category::PackageCache, "pip cache".into()))
+            .find_row(&RowKey::Group(
+                Category::PackageCache.to_string(),
+                "pip cache".into(),
+            ))
             .expect("pip row");
         let row = tree.visible_rows()[pip];
         tree.expand(row);
@@ -735,7 +741,7 @@ mod tests {
             cache("/home/me/.cache/pip", "pip cache", 20),
             entry("/home/me/.cursor/worktrees/app/wip", SafetyLevel::Danger),
         ]);
-        let mut rebuilt = Tree::from_scan_result(&after, Order::Size);
+        let mut rebuilt = Tree::from_scan_result(&after, Arrangement::default());
         rebuilt.restore(&state);
 
         let selected: Vec<PathBuf> = rebuilt
@@ -747,12 +753,12 @@ mod tests {
         let agents = rebuilt
             .categories
             .iter()
-            .find(|c| c.category == Category::AgentSession)
+            .find(|c| c.title == Category::AgentSession.to_string())
             .expect("agents");
         assert!(!agents.expanded);
         let pip_row = rebuilt
             .find_row(&RowKey::Entry(
-                Category::PackageCache,
+                Category::PackageCache.to_string(),
                 "pip cache".into(),
                 PathBuf::from("/home/me/.cache/pip"),
             ))
@@ -764,14 +770,17 @@ mod tests {
     fn a_row_that_disappears_is_found_through_its_parent() {
         let mut tree = Tree::from_scan_result(
             &result(vec![cache("/home/me/.npm/_cacache", "npm cache", 30)]),
-            Order::Size,
+            Arrangement::default(),
         );
         let gone = RowKey::Entry(
-            Category::PackageCache,
+            Category::PackageCache.to_string(),
             "npm cache".into(),
             PathBuf::from("/home/me/.npm/deleted"),
         );
-        let group = tree.find_row(&RowKey::Group(Category::PackageCache, "npm cache".into()));
+        let group = tree.find_row(&RowKey::Group(
+            Category::PackageCache.to_string(),
+            "npm cache".into(),
+        ));
         assert_eq!(tree.find_row(&gone), group);
     }
 }

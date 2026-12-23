@@ -530,12 +530,14 @@ fn walk_dir(dir: &Path, depth: usize, dirs: &mut Vec<IndexedDir>, git_roots: &mu
         dirs.push(IndexedDir {
             path: path.clone(),
             name: name_owned.clone(),
-            mtime: entry.metadata().ok().map_or(0, |m| {
-                m.modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs())
-            }),
+            // Zero matches no directory: one still changing is looked at again.
+            mtime: entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .filter(|modified| super::walker::is_settled(*modified))
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs()),
         });
 
         // Don't recurse into known heavy dirs (O(1) HashSet lookup).

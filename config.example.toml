@@ -167,3 +167,12 @@ auto_clean_categories = [
     "system-junk", "logs", "docker", "toolchain",
     "stale-project", "downloads",
 ]
+
+# Limits: warn when one project, agent or session holds more than this, counting
+# what it is using right now. A scan says so, and the monitor sends a
+# notification. With a limit set the monitor scans every time it polls.
+# per = "project", "agent", "session" or "category"
+#
+# [[limits]]
+# per = "session"
+# size = "20G"

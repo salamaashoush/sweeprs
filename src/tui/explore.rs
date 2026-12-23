@@ -193,6 +193,8 @@ impl Explorer {
             description: format!("Explored: {}", child.name),
             item_count: None,
             growth: None,
+            owner: crate::owners::Owner::default(),
+            in_use: 0,
         })
     }
 
@@ -267,6 +269,8 @@ mod tests {
             description: path.to_owned(),
             item_count: None,
             growth: None,
+            owner: crate::owners::Owner::default(),
+            in_use: 0,
         };
         let entries = [
             entry("/home/u/.cache/zig", 10),

@@ -1,10 +1,24 @@
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use rayon::prelude::*;
 
 use super::disk_map::{Activity, DiskMap};
 use crate::sys::{self, Kind, Sharing, Stat};
+
+/// How long after a change a directory's time is sure to show the next one.
+///
+/// Times are kept in steps: two seconds on FAT, a clock tick of 16 ms on Windows.
+/// A change in the same step as the last one leaves the time as it was.
+pub const SETTLES_IN: Duration = Duration::from_secs(2);
+
+/// Whether what was read of a directory with this modification time can be
+/// recognised as outdated later.
+pub fn is_settled(modified: SystemTime) -> bool {
+    SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age >= SETTLES_IN)
+}
 
 /// The paths directly in `dir`, or none if it cannot be read.
 pub fn children(dir: &Path) -> Vec<PathBuf> {

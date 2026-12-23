@@ -4,7 +4,9 @@ use rustc_hash::FxHashMap;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use yansi::Paint;
 
-use crate::scanner::entry::{Category, DiskInfo, Order, SafetyLevel, ScanResult, ScannedEntry};
+use crate::limits::Excess;
+use crate::owners::GroupBy;
+use crate::scanner::entry::{DiskInfo, Order, SafetyLevel, ScanResult, ScannedEntry};
 use crate::util;
 use crate::virtual_entry;
 
@@ -19,6 +21,7 @@ const SIZE_COL: usize = 10;
 const GROWTH_COL: usize = 11;
 const BADGE_COL: usize = 7;
 const NAME_COL: usize = 22;
+const NAME_MAX: usize = 46;
 const BAR_COL: usize = 12;
 const MIN_WIDTH_FOR_BAR: usize = 96;
 const DESC_MAX: usize = 48;
@@ -122,6 +125,15 @@ pub fn truncate_end(text: &str, max: usize) -> String {
     out
 }
 
+/// Cut a heading to `max` columns. Of a path the end is what tells it apart.
+pub fn truncate_title(title: &str, max: usize) -> String {
+    if title.starts_with(['~', '/']) {
+        truncate_start(title, max)
+    } else {
+        truncate_end(title, max)
+    }
+}
+
 fn pad_to(text: &str, width: usize) -> String {
     let fill = width.saturating_sub(text.width());
     format!("{text}{}", " ".repeat(fill))
@@ -141,24 +153,46 @@ fn share_bar(part: u64, whole: u64) -> String {
     )
 }
 
-/// Group entries by category, largest category first, largest entry first.
-pub fn group_by_category<'a>(
+/// Entries listed under one heading.
+pub struct Group<'a> {
+    pub title: String,
+    pub entries: Vec<&'a ScannedEntry>,
+}
+
+/// How a listing is divided and what comes first in it.
+#[derive(Clone, Copy, Default)]
+pub struct Arrangement {
+    pub by: GroupBy,
+    pub order: Order,
+}
+
+/// Divide entries into groups, each with its weightiest entry first. What has
+/// no owner of the kind asked for comes last, however much it is.
+pub fn arrange<'a>(
     entries: impl IntoIterator<Item = &'a ScannedEntry>,
-    order: Order,
-) -> Vec<(Category, Vec<&'a ScannedEntry>)> {
-    let mut groups: indexmap::IndexMap<Category, Vec<&'a ScannedEntry>> = indexmap::IndexMap::new();
+    Arrangement { by, order }: Arrangement,
+) -> Vec<Group<'a>> {
+    let mut groups: indexmap::IndexMap<Option<String>, Vec<&'a ScannedEntry>> =
+        indexmap::IndexMap::new();
     for entry in entries {
-        groups.entry(entry.category).or_default().push(entry);
+        groups.entry(by.owner_of(entry)).or_default().push(entry);
     }
+    let weight = |e: &ScannedEntry| order.weight(e.size, e.growth);
     let mut groups: Vec<_> = groups.into_iter().collect();
-    for (_, entries) in &mut groups {
-        entries.sort_by_key(|e| std::cmp::Reverse(order.weight(e.size, e.growth)));
-    }
-    groups.sort_by_key(|(_, entries)| {
-        let weights = entries.iter().map(|e| order.weight(e.size, e.growth));
-        std::cmp::Reverse(weights.sum::<i64>())
+    groups.sort_by_key(|(owner, entries)| {
+        let total: i64 = entries.iter().map(|e| weight(e)).sum();
+        (owner.is_none(), std::cmp::Reverse(total))
     });
     groups
+        .into_iter()
+        .map(|(owner, mut entries)| {
+            entries.sort_by_key(|e| std::cmp::Reverse(weight(e)));
+            Group {
+                title: owner.unwrap_or_else(|| by.nobody()),
+                entries,
+            }
+        })
+        .collect()
 }
 
 /// `12.4 GiB safe · 3.1 GiB caution`, largest share first.
@@ -255,9 +289,9 @@ fn dominant_name(rest: &[&ScannedEntry]) -> Option<String> {
     (count > 1 && count * 2 >= rest.len()).then(|| format!("{count} × {name}"))
 }
 
-fn print_category_header(
+fn print_group_header(
     index: Option<usize>,
-    category: Category,
+    (title, name_width): (&str, usize),
     entries: &[&ScannedEntry],
     grand_total: u64,
     width: Option<usize>,
@@ -287,7 +321,7 @@ fn print_category_header(
         String::new()
     };
     let used = index.map_or(0, |_| 4)
-        + NAME_COL
+        + name_width
         + 2
         + SIZE_COL
         + 2
@@ -296,12 +330,19 @@ fn print_category_header(
         + 2
         + 10
         + 2;
-    let mix_room = width.map(|w| w.saturating_sub(used));
+    let in_use: u64 = entries.iter().map(|e| e.in_use).sum();
+    let in_use = if in_use > 0 {
+        format!("+ {} in use  ", util::human_size(in_use))
+    } else {
+        String::new()
+    };
+    let mix_room = width.map(|w| w.saturating_sub(used + in_use.width()));
     println!(
-        "{number}{}  {:>SIZE_COL$}  {bar}{share:>4}  {:>4} {items}  {}",
-        pad_to(&category.to_string(), NAME_COL).bold(),
+        "{number}{}  {:>SIZE_COL$}  {bar}{share:>4}  {:>4} {items}  {}{}",
+        pad_to(&truncate_title(title, name_width), name_width).bold(),
         util::human_size(total).bold(),
         count,
+        in_use.yellow(),
         safety_mix(entries, mix_room),
     );
 }
@@ -379,6 +420,13 @@ fn print_growth(result: &ScanResult) {
     );
 }
 
+/// Owners over a limit from the config.
+fn print_excesses(excesses: &[Excess]) {
+    for excess in excesses {
+        println!("  {} {}", "Over limit:".red().bold(), excess.describe());
+    }
+}
+
 fn print_entry_line(entry: &ScannedEntry, cols: &Columns, width: Option<usize>) {
     let Columns {
         indent,
@@ -422,19 +470,26 @@ fn print_entry_line(entry: &ScannedEntry, cols: &Columns, width: Option<usize>) 
 }
 
 /// The per-category listing shared by `scan` and `clean`.
-pub fn print_listing(groups: &[(Category, Vec<&ScannedEntry>)], listing: Listing) {
+pub fn print_listing(groups: &[Group<'_>], listing: Listing) {
     let grand_total: u64 = groups
         .iter()
-        .flat_map(|(_, entries)| entries.iter().map(|e| e.size))
+        .flat_map(|group| group.entries.iter().map(|e| e.size))
         .sum();
     let width = terminal_width();
     let indent = if listing.numbered { 6 } else { 2 };
 
-    for (i, (category, entries)) in groups.iter().enumerate() {
+    // A path or a session's title needs more room than a category's name.
+    let name_width = groups
+        .iter()
+        .map(|g| g.title.width())
+        .max()
+        .unwrap_or(0)
+        .clamp(NAME_COL, NAME_MAX);
+    for (i, Group { title, entries }) in groups.iter().enumerate() {
         println!();
-        print_category_header(
+        print_group_header(
             listing.numbered.then_some(i),
-            *category,
+            (title, name_width),
             entries,
             grand_total,
             width,
@@ -490,7 +545,7 @@ pub fn plural(count: usize, one: &str, many: &str) -> String {
 
 /// The footer's total line, with the safety split on a second line when the
 /// entries are not all at one level.
-pub fn print_totals(entries: &[&ScannedEntry], categories: usize, qualifier: &str) {
+pub fn print_totals(entries: &[&ScannedEntry], (groups, by): (usize, GroupBy), qualifier: &str) {
     let total: u64 = entries.iter().map(|e| e.size).sum();
     let uniform = entries
         .first()
@@ -503,7 +558,7 @@ pub fn print_totals(entries: &[&ScannedEntry], categories: usize, qualifier: &st
         "  {}{qualifier} in {} across {}{all_one}",
         util::human_size(total).bold().green(),
         plural(entries.len(), "item", "items"),
-        plural(categories, "category", "categories"),
+        plural(groups, by.label(), by.plural()),
     );
     if uniform.is_none() && !entries.is_empty() {
         println!("  {}", safety_mix(entries, None));
@@ -515,17 +570,22 @@ pub fn rule() {
     println!("{}", "─".repeat(width).dim());
 }
 
-pub fn print_table(result: &ScanResult, detail: Detail, order: Order) {
+pub fn print_table(
+    result: &ScanResult,
+    excesses: &[Excess],
+    detail: Detail,
+    arrangement: Arrangement,
+) {
     print_header(result);
 
     if let Some(ref disk) = result.disk_info {
         print_disk_info(disk);
     }
 
-    let groups = group_by_category(&result.entries, order);
+    let groups = arrange(&result.entries, arrangement);
     if groups.is_empty() {
         println!();
-        if order == Order::Growth {
+        if arrangement.order == Order::Growth {
             print_growth(result);
         } else {
             println!("{}", "Nothing reclaimable found.".dim());
@@ -544,12 +604,13 @@ pub fn print_table(result: &ScanResult, detail: Detail, order: Order) {
     println!();
     rule();
     let all: Vec<&ScannedEntry> = result.entries.iter().collect();
-    print_totals(&all, groups.len(), " reclaimable");
+    print_totals(&all, (groups.len(), arrangement.by), " reclaimable");
     print_growth(result);
+    print_excesses(excesses);
     let mut hints = Vec::new();
-    let truncated = groups.iter().any(|(_, entries)| {
-        let total = entries.iter().map(|e| e.size).sum();
-        listed_count(entries, total, Detail::Compact) < entries.len()
+    let truncated = groups.iter().any(|group| {
+        let total = group.entries.iter().map(|e| e.size).sum();
+        listed_count(&group.entries, total, Detail::Compact) < group.entries.len()
     });
     if detail == Detail::Compact && truncated {
         hints.push(format!("{} to list every item", "-v".bold()));
@@ -690,6 +751,7 @@ fn print_disk_info(disk: &DiskInfo) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scanner::entry::Category;
     use std::path::PathBuf;
 
     fn entry(path: &str, size: u64) -> ScannedEntry {
@@ -701,6 +763,8 @@ mod tests {
             description: String::new(),
             item_count: None,
             growth: None,
+            owner: crate::owners::Owner::default(),
+            in_use: 0,
         }
     }
 
