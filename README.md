@@ -579,6 +579,25 @@ critical_threshold_percent = 90 # Critical alert at this %
 auto_clean = true               # Delete Safe items when the warning threshold is passed
 ```
 
+### Your Own Cache Rules
+
+The caches sweeprs knows by name are data, not code. To add one, put a `.toml`
+file in the `rules` directory beside your config (`sweeprs config` prints it):
+
+```toml
+[[cache]]
+name = "Acme build cache"
+category = "cache"        # any name from `sweeprs categories`
+safety = "caution"        # safe, caution or danger
+paths = ["cache:acme", "$ACME_CACHE_DIR", "~/.acme/artifacts"]
+```
+
+Your files are read exactly like the built-in
+[`caches.toml`](src/rules/caches.toml), which describes the path templates. A
+rule with a built-in name replaces that rule, and `paths = []` turns it off. A
+mistake in a rule file stops sweeprs with the file's name rather than being
+skipped.
+
 ### Recommended Config for Automated Cleanup
 
 For CI or cron jobs that should clean common safe caches automatically:
@@ -643,7 +662,8 @@ src/
     cli_cache.rs     Output of docker, brew, simctl and others, fetched once per scan
   rules/
     mod.rs           CleanupRule trait, rule registry, overlap resolution
-    known_dirs.rs    One table of every cache known by name, for every system
+    caches.toml      Every cache known by name, for every system, as data
+    known_dirs.rs    Reads caches.toml and your own rule files
     temp.rs          Temp directories and agent scratch
     tagged_caches.rs Directories marked with CACHEDIR.TAG
     chromium.rs      Chromium browser and Electron app caches

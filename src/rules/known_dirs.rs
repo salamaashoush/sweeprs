@@ -1,231 +1,127 @@
-//! Every cache and download directory known by name, in one table.
+//! Cache and download directories known by name.
 //!
-//! A row is a tool and the places it keeps something it can make or fetch
-//! again. Places are templates, so one row serves every system:
-//!
-//! - `cache:x` is `x` in the system's cache directory (`~/Library/Caches`,
-//!   `$XDG_CACHE_HOME`) and in `~/.cache`, which command-line tools use
-//!   everywhere;
-//! - `~/x` is `x` in the home directory;
-//! - `$VAR/x` is `x` in the directory the variable names, when it is set. Tools
-//!   that let the user move their cache are listed by that variable too;
-//! - `local:x` and `roaming:x` are in `%LOCALAPPDATA%` and `%APPDATA%`.
-//!
-//! `Safe` means nothing is lost but time. A directory that also holds what a
-//! person made or installed by hand is not `Safe`, and the row names only the
-//! part of it that comes back. `~/.gem` holds `credentials`, `~/.dotnet` is the
-//! SDK itself, `~/.cache/huggingface` the access token: none of them is here.
+//! The rules themselves are data: `caches.toml` is built in, and files in the
+//! user's `rules` directory are read the same way after it. The format is
+//! described at the top of `caches.toml`.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 
+use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
+use serde::Deserialize;
 
 use crate::config::Config;
 use crate::rules::CleanupRule;
 use crate::scanner::entry::{Category, SafetyLevel, ScannedEntry};
 
-use Category::{
-    AppCache, BrowserCache, IdeCache, LlmModels, LogFile, MacosSpecific, MobileBackup,
-    PackageCache, SystemJunk,
-};
-use SafetyLevel::{Caution, Danger, Safe};
+const BUILT_IN: &str = include_str!("caches.toml");
 
-struct Known {
-    name: &'static str,
-    category: Category,
-    safety: SafetyLevel,
-    places: &'static [&'static str],
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleFile {
+    #[serde(default)]
+    cache: Vec<CacheRule>,
 }
 
-const fn known(
-    name: &'static str,
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheRule {
+    name: String,
+    #[serde(deserialize_with = "category")]
     category: Category,
     safety: SafetyLevel,
-    places: &'static [&'static str],
-) -> Known {
-    Known {
-        name,
-        category,
-        safety,
-        places,
+    paths: Vec<String>,
+}
+
+fn category<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Category, D::Error> {
+    let name = String::deserialize(input)?;
+    Category::from_arg(&name).ok_or_else(|| {
+        serde::de::Error::custom(format!(
+            "unknown category \"{name}\"; see `sweeprs categories`"
+        ))
+    })
+}
+
+/// Read one rule file and check what serde cannot.
+fn parse(text: &str) -> Result<Vec<CacheRule>> {
+    let file: RuleFile = toml::from_str(text)?;
+    for rule in &file.cache {
+        if rule.safety == SafetyLevel::Error {
+            bail!("\"{}\": safety is safe, caution or danger", rule.name);
+        }
+        for path in &rule.paths {
+            check_template(path).with_context(|| format!("\"{}\"", rule.name))?;
+        }
+    }
+    Ok(file.cache)
+}
+
+/// Reject a template that would silently name nothing, or a whole root.
+fn check_template(template: &str) -> Result<()> {
+    let rest = ["cache:", "local:", "roaming:", "~/"]
+        .iter()
+        .find_map(|prefix| template.strip_prefix(prefix))
+        .or_else(|| {
+            template
+                .strip_prefix('$')
+                .filter(|rest| !rest.starts_with('/'))
+        });
+    let Some(rest) = rest else {
+        bail!("path \"{template}\" does not start with cache:, local:, roaming:, ~/ or $VAR");
+    };
+    let mut parts = Path::new(rest).components();
+    if !parts.clone().any(|_| true) || !parts.all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        bail!("path \"{template}\" does not name a directory below its start");
+    }
+    Ok(())
+}
+
+/// Put `added` over `rules`: the same name replaces, no paths removes.
+fn overlay(rules: &mut Vec<CacheRule>, added: Vec<CacheRule>) {
+    for rule in added {
+        rules.retain(|r| r.name != rule.name);
+        if !rule.paths.is_empty() {
+            rules.push(rule);
+        }
     }
 }
 
-#[rustfmt::skip]
-const TABLE: &[Known] = &[
-    // --- JavaScript ---
-    known("npm cache", PackageCache, Safe, &["~/.npm/_cacache", "~/.npm/_npx", "~/.npm/_logs", "local:npm-cache", "$npm_config_cache/_cacache", "$NPM_CONFIG_CACHE/_cacache"]),
-    known("Yarn cache", PackageCache, Safe, &["cache:Yarn", "cache:yarn", "local:Yarn/Cache", "$YARN_CACHE_FOLDER", "~/.yarn/berry/cache", "local:Yarn/Berry/cache"]),
-    known("pnpm store", PackageCache, Safe, &["~/Library/pnpm/store", "~/.local/share/pnpm/store", "local:pnpm/store", "local:pnpm-cache", "cache:pnpm", "$PNPM_HOME/store", "~/.pnpm-store"]),
-    known("Bun cache", PackageCache, Safe, &["~/.bun/install/cache", "$BUN_INSTALL_CACHE_DIR"]),
-    known("Deno cache", PackageCache, Safe, &["cache:deno", "local:deno", "$DENO_DIR"]),
-    known("Corepack cache", PackageCache, Safe, &["cache:node/corepack"]),
-    known("node-gyp headers", PackageCache, Safe, &["cache:node-gyp", "local:node-gyp/Cache", "~/.node-gyp", "~/.electron-gyp"]),
-    known("TypeScript type acquisition cache", PackageCache, Safe, &["cache:typescript", "local:Microsoft/TypeScript"]),
-    known("Turborepo cache", PackageCache, Safe, &["cache:turbo", "~/.turbo/cache"]),
-    known("Nx cache", PackageCache, Safe, &["cache:nx"]),
-    known("Prisma engines", PackageCache, Safe, &["cache:prisma"]),
-    known("Expo caches", PackageCache, Safe, &["~/.expo/android-apk-cache", "~/.expo/ios-simulator-app-cache", "~/.expo/native-modules-cache", "~/.expo/schema-cache", "~/.expo/template-cache", "~/.expo/versions-cache"]),
-    // --- Rust ---
-    known("Cargo registry", PackageCache, Safe, &["~/.cargo/registry/cache", "~/.cargo/registry/src", "$CARGO_HOME/registry/cache", "$CARGO_HOME/registry/src"]),
-    known("Cargo git dependencies", PackageCache, Safe, &["~/.cargo/git/checkouts", "~/.cargo/git/db", "$CARGO_HOME/git/checkouts", "$CARGO_HOME/git/db"]),
-    known("sccache", PackageCache, Safe, &["cache:sccache", "cache:Mozilla.sccache", "local:Mozilla/sccache", "$SCCACHE_DIR"]),
-    // --- Go ---
-    known("Go module cache", PackageCache, Safe, &["~/go/pkg/mod", "$GOPATH/pkg/mod", "$GOMODCACHE"]),
-    known("Go build cache", PackageCache, Safe, &["cache:go-build", "local:go-build", "$GOCACHE"]),
-    known("golangci-lint cache", PackageCache, Safe, &["cache:golangci-lint", "local:golangci-lint"]),
-    // --- Python ---
-    known("pip cache", PackageCache, Safe, &["cache:pip", "local:pip/Cache", "$PIP_CACHE_DIR"]),
-    known("uv cache", PackageCache, Safe, &["cache:uv", "local:uv/cache", "$UV_CACHE_DIR"]),
-    known("Poetry cache", PackageCache, Safe, &["cache:pypoetry/cache", "cache:pypoetry/artifacts", "local:pypoetry/Cache"]),
-    known("PDM cache", PackageCache, Safe, &["cache:pdm", "local:pdm/pdm/Cache"]),
-    known("pipenv cache", PackageCache, Safe, &["cache:pipenv", "local:pipenv/pipenv/Cache"]),
-    known("pre-commit environments", PackageCache, Safe, &["cache:pre-commit", "cache:prek"]),
-    known("pyenv downloads", PackageCache, Safe, &["~/.pyenv/cache"]),
-    known("Conda packages", PackageCache, Safe, &["~/.conda/pkgs"]),
-    known("Ruff and mypy caches", PackageCache, Safe, &["cache:ruff", "cache:mypy"]),
-    known("Keras datasets and models", PackageCache, Caution, &["~/.keras/datasets", "~/.keras/models"]),
-    // --- Java, Kotlin, Android ---
-    // Holds what `mvn install` put there too, which no server has.
-    known("Maven repository", PackageCache, Caution, &["~/.m2/repository"]),
-    known("Maven wrapper distributions", PackageCache, Safe, &["~/.m2/wrapper/dists"]),
-    known("Gradle caches", PackageCache, Safe, &["~/.gradle/caches", "~/.gradle/native", "~/.gradle/wrapper/dists", "$GRADLE_USER_HOME/caches", "$GRADLE_USER_HOME/wrapper/dists"]),
-    known("Gradle daemon logs", LogFile, Safe, &["~/.gradle/daemon"]),
-    known("Android build cache", PackageCache, Safe, &["~/.android/build-cache", "~/.android/cache"]),
-    known("Coursier cache", PackageCache, Safe, &["cache:coursier", "cache:Coursier", "local:Coursier/cache"]),
-    known("Ivy cache", PackageCache, Safe, &["~/.ivy2/cache"]),
-    known("SDKMAN archives", PackageCache, Safe, &["~/.sdkman/archives", "~/.sdkman/tmp"]),
-    // --- .NET ---
-    known("NuGet packages", PackageCache, Safe, &["~/.nuget/packages", "$NUGET_PACKAGES", "~/.local/share/NuGet/http-cache", "~/.local/share/NuGet/v3-cache", "local:NuGet/v3-cache", "local:NuGet/http-cache"]),
-    // --- Ruby, PHP ---
-    known("RubyGems specs", PackageCache, Safe, &["~/.gem/specs"]),
-    known("Bundler cache", PackageCache, Safe, &["~/.bundle/cache"]),
-    known("rbenv downloads", PackageCache, Safe, &["~/.rbenv/cache"]),
-    known("CocoaPods cache", PackageCache, Safe, &["cache:CocoaPods"]),
-    // Cloning every podspec again takes minutes.
-    known("CocoaPods spec repos", PackageCache, Caution, &["~/.cocoapods/repos"]),
-    known("Composer cache", PackageCache, Safe, &["~/.composer/cache", "cache:composer", "local:Composer"]),
-    // --- C, C++, Zig, Bazel, Nix ---
-    known("ccache", PackageCache, Safe, &["cache:ccache", "~/.ccache", "local:ccache", "$CCACHE_DIR"]),
-    known("Bazel cache", PackageCache, Safe, &["cache:bazel", "cache:bazelisk"]),
-    known("Zig global cache", PackageCache, Safe, &["cache:zig", "local:zig"]),
-    known("vcpkg archives", PackageCache, Safe, &["cache:vcpkg/archives", "local:vcpkg/archives", "local:vcpkg/downloads"]),
-    known("Conan packages", PackageCache, Caution, &["~/.conan2/p"]),
-    // --- Swift, Dart, other languages ---
-    known("Swift PM cache", PackageCache, Safe, &["cache:org.swift.swiftpm"]),
-    known("Carthage cache", PackageCache, Safe, &["cache:org.carthage.CarthageKit"]),
-    // `hosted` only: `global_packages` and `bin` are tools installed with
-    // `dart pub global activate`, which nothing reinstalls on its own.
-    known("Dart pub cache", PackageCache, Safe, &["~/.pub-cache/hosted", "~/.pub-cache/git", "local:Pub/Cache/hosted", "$PUB_CACHE/hosted"]),
-    known("Dart analysis server", PackageCache, Safe, &["~/.dartServer"]),
-    known("Cabal packages", PackageCache, Safe, &["~/.cabal/packages", "cache:cabal/packages"]),
-    known("Hex packages", PackageCache, Safe, &["~/.hex/packages", "cache:rebar3/hex"]),
-    known("opam downloads", PackageCache, Safe, &["~/.opam/download-cache"]),
-    known("Julia compiled code", PackageCache, Safe, &["~/.julia/compiled"]),
-    // --- Tool managers ---
-    // `~/.local/share/mise` is not here: `toolchain.rs` goes through it version
-    // by version, so the tools in use survive.
-    known("mise cache", PackageCache, Safe, &["cache:mise", "$MISE_CACHE_DIR"]),
-    known("asdf downloads", PackageCache, Safe, &["~/.asdf/downloads"]),
-    known("Homebrew downloads", PackageCache, Safe, &["cache:Homebrew", "$HOMEBREW_CACHE"]),
-    known("Scoop downloads", PackageCache, Safe, &["~/scoop/cache"]),
-    known("winget downloads", PackageCache, Safe, &["local:Temp/WinGet"]),
-    // --- Cloud and infrastructure ---
-    known("gcloud logs and cache", PackageCache, Safe, &["cache:gcloud", "~/.config/gcloud/logs"]),
-    known("AWS CLI cache", PackageCache, Safe, &["~/.aws/cli/cache"]),
-    known("Azure CLI caches", PackageCache, Safe, &["~/.azure/commands", "~/.azure/logs"]),
-    known("Terraform plugin cache", PackageCache, Safe, &["~/.terraform.d/plugin-cache", "$TF_PLUGIN_CACHE_DIR"]),
-    known("Helm cache", PackageCache, Safe, &["cache:helm", "local:Temp/helm"]),
-    known("kubectl discovery cache", PackageCache, Safe, &["~/.kube/cache/discovery", "~/.kube/cache/http"]),
-    known("Minikube cache", PackageCache, Safe, &["~/.minikube/cache"]),
-    known("Docker buildx cache", PackageCache, Safe, &["~/.docker/buildx/cache", "~/.docker/desktop/cache"]),
-    known("Podman cache", Category::Docker, Safe, &["cache:containers"]),
-    known("Lima images", Category::Docker, Safe, &["cache:lima", "cache:colima"]),
-    known("Vagrant temporary boxes", Category::Docker, Safe, &["~/.vagrant.d/tmp"]),
-    // --- Browsers and runtimes that test tools download ---
-    known("Playwright browsers", PackageCache, Safe, &["cache:ms-playwright", "local:ms-playwright", "cache:ms-playwright-mcp", "$PLAYWRIGHT_BROWSERS_PATH"]),
-    known("Puppeteer browsers", PackageCache, Safe, &["cache:puppeteer", "$PUPPETEER_CACHE_DIR"]),
-    known("Cypress binaries", PackageCache, Safe, &["cache:Cypress", "local:Cypress/Cache"]),
-    known("Selenium drivers", PackageCache, Safe, &["cache:selenium"]),
-    known("Electron downloads", PackageCache, Safe, &["cache:electron", "cache:electron-builder", "local:electron/Cache", "local:electron-builder/Cache"]),
-    known("ferridriver bytecode cache", PackageCache, Safe, &["cache:ferridriver/bytecode"]),
-    // --- Models and agents ---
-    known("Hugging Face models and datasets", LlmModels, Caution, &["cache:huggingface/hub", "cache:huggingface/datasets", "cache:huggingface/xet", "cache:huggingface/assets", "$HF_HOME/hub", "$HF_HOME/datasets", "$HF_HOME/xet", "$HF_HUB_CACHE"]),
-    known("llama.cpp models", LlmModels, Caution, &["cache:llama.cpp"]),
-    known("Whisper models", LlmModels, Caution, &["cache:whisper"]),
-    known("PyTorch hub", LlmModels, Caution, &["cache:torch", "$TORCH_HOME"]),
-    known("ModelScope models", LlmModels, Caution, &["cache:modelscope"]),
-    known("Kaggle downloads", LlmModels, Caution, &["cache:kagglehub", "~/.kaggle/cache"]),
-    known("vLLM cache", LlmModels, Safe, &["cache:vllm"]),
-    known("Triton cache", LlmModels, Safe, &["~/.triton/cache"]),
-    known("NLTK, spaCy and tiktoken data", LlmModels, Safe, &["cache:tiktoken", "cache:spacy", "~/nltk_data"]),
-    known("Weights & Biases cache", LlmModels, Safe, &["cache:wandb"]),
-    known("GPT4All models", LlmModels, Caution, &["cache:gpt4all"]),
-    known("LM Studio models", LlmModels, Caution, &["cache:lm-studio/models", "~/.lmstudio/models"]),
-    known("Jan models", LlmModels, Caution, &["~/jan/models", "~/.jan/models"]),
-    // The apps' own data has the chats in it.
-    known("LLM desktop app data (chats)", LlmModels, Danger, &["~/Library/Application Support/LM Studio", "~/Library/Application Support/nomic.ai", "~/Library/Application Support/Jan", "~/.local/share/nomic.ai", "roaming:LM Studio", "local:nomic.ai", "roaming:Jan"]),
-    known("Agent browser downloads", Category::AiTools, Caution, &["~/.agent-browser/browsers", "cache:chrome-devtools-mcp"]),
-    known("Codex runtimes", Category::AiTools, Safe, &["cache:codex-runtimes"]),
-    // --- Editors ---
-    known("Xcode caches", IdeCache, Safe, &["cache:com.apple.dt.Xcode", "~/Library/Developer/Xcode/Products", "~/Library/Developer/Xcode/DocumentationIndex", "~/Library/Developer/Xcode/DocumentationCache", "~/Library/Developer/Xcode/UserData/IB Support", "~/Library/Developer/CoreSimulator/Caches", "~/Library/Developer/XCPGDevices", "~/Library/Developer/XCTestDevices"]),
-    known("Zed cache", IdeCache, Safe, &["cache:dev.zed.Zed", "cache:Zed", "cache:zed", "~/Library/Application Support/Zed/node/cache"]),
-    known("Sublime Text cache", IdeCache, Safe, &["cache:com.sublimetext.4", "cache:sublime-text", "local:Sublime Text/Cache"]),
-    known("Neovim cache", IdeCache, Safe, &["cache:nvim", "local:Temp/nvim"]),
-    // --- Browsers ---
-    known("Chrome cache", BrowserCache, Safe, &["cache:Google/Chrome", "cache:google-chrome", "cache:chromium", "cache:Chromium"]),
-    known("Firefox cache", BrowserCache, Safe, &["cache:Firefox", "cache:mozilla/firefox", "local:Mozilla/Firefox/Profiles"]),
-    known("Safari cache", BrowserCache, Safe, &["cache:com.apple.Safari"]),
-    known("Arc cache", BrowserCache, Safe, &["cache:company.thebrowser.Browser", "cache:Arc"]),
-    known("Dia cache", BrowserCache, Safe, &["cache:company.thebrowser.dia", "cache:Dia"]),
-    known("Brave cache", BrowserCache, Safe, &["cache:BraveSoftware/Brave-Browser"]),
-    known("Microsoft Edge cache", BrowserCache, Safe, &["cache:Microsoft Edge", "cache:microsoft-edge"]),
-    known("Opera cache", BrowserCache, Safe, &["cache:com.operasoftware.Opera", "cache:opera"]),
-    known("Vivaldi cache", BrowserCache, Safe, &["cache:Vivaldi", "cache:vivaldi"]),
-    known("Zen cache", BrowserCache, Safe, &["cache:zen"]),
-    // --- Apps ---
-    known("Microsoft Teams", AppCache, Safe, &["cache:com.microsoft.teams2", "cache:ms-teams"]),
-    known("Spotify", AppCache, Safe, &["cache:com.spotify.client", "cache:spotify", "local:Spotify/Storage", "local:Spotify/Data"]),
-    known("Zoom", AppCache, Safe, &["cache:us.zoom.xos", "cache:zoom"]),
-    known("Telegram", AppCache, Safe, &["cache:ru.keepcoder.Telegram", "cache:TelegramDesktop"]),
-    known("WhatsApp", AppCache, Safe, &["cache:net.whatsapp.WhatsApp"]),
-    known("Figma", AppCache, Safe, &["cache:com.figma.Desktop", "cache:com.figma.agent"]),
-    known("Notion", AppCache, Safe, &["cache:notion.id"]),
-    known("Linear", AppCache, Safe, &["cache:com.linear"]),
-    known("1Password", AppCache, Safe, &["cache:com.1password.1password"]),
-    known("Postman", AppCache, Safe, &["cache:com.postmanlabs.mac"]),
-    known("Docker Desktop", AppCache, Safe, &["cache:com.docker.docker"]),
-    known("Obsidian", AppCache, Safe, &["cache:md.obsidian"]),
-    known("Canva", AppCache, Safe, &["cache:com.canva.CanvaDesktop"]),
-    known("Grammarly", AppCache, Safe, &["cache:com.grammarly.ProjectLlama"]),
-    known("Raycast", AppCache, Safe, &["cache:com.raycast.macos"]),
-    known("Unity editor cache", AppCache, Safe, &["cache:com.unity3d.UnityEditor", "~/Library/Unity/cache", "local:Unity/cache"]),
-    known("Steam caches", AppCache, Safe, &["cache:com.valvesoftware.steam", "~/Library/Application Support/Steam/steamapps/shadercache", "~/Library/Application Support/Steam/appcache/httpcache", "~/.local/share/Steam/steamapps/shadercache", "local:Steam/htmlcache"]),
-    known("Epic Games Launcher cache", AppCache, Safe, &["cache:com.epicgames.EpicGamesLauncher", "local:EpicGamesLauncher/Saved/webcache"]),
-    known("Shader caches", AppCache, Safe, &["cache:mesa_shader_cache", "cache:mesa_shader_cache_db", "cache:nvidia", "~/.nv/ComputeCache", "cache:radv_builtin_shaders", "local:NVIDIA/DXCache", "local:NVIDIA/GLCache", "local:AMD/DxCache", "local:D3DSCache"]),
-    known("Thumbnails and font cache", AppCache, Safe, &["cache:thumbnails", "cache:fontconfig", "cache:man"]),
-    known("AUR helper caches", PackageCache, Safe, &["cache:paru", "cache:yay"]),
-    // --- macOS ---
-    known("Apple Music cache", MacosSpecific, Safe, &["cache:com.apple.Music"]),
-    known("Podcasts cache", MacosSpecific, Safe, &["cache:com.apple.podcasts"]),
-    known("iMessage cache", MacosSpecific, Safe, &["~/Library/Messages/Caches"]),
-    known("iMessage attachments", MacosSpecific, Danger, &["~/Library/Messages/Attachments"]),
-    known("Apple Maps cache", MacosSpecific, Safe, &["cache:GeoServices", "cache:com.apple.Maps"]),
-    known("Speech and Siri cache", MacosSpecific, Safe, &["cache:com.apple.SpeechRecognitionCore", "cache:VoiceServices", "cache:com.apple.parsec", "cache:com.apple.parsecd"]),
-    known("iCloud sync cache", MacosSpecific, Safe, &["cache:com.apple.bird", "cache:CloudKit"]),
-    known("iMovie, Final Cut, Logic and GarageBand caches", MacosSpecific, Safe, &["cache:com.apple.iMovieApp", "cache:com.apple.FinalCut", "cache:com.apple.logic10", "cache:com.apple.garageband10"]),
-    known("GarageBand and Logic libraries", MacosSpecific, Danger, &["~/Library/Application Support/GarageBand", "~/Library/Application Support/Logic"]),
-    known("Apple audio loops", MacosSpecific, Caution, &["~/Library/Audio/Apple Loops"]),
-    known("App Store and update downloads", SystemJunk, Safe, &["cache:com.apple.appstore", "cache:com.apple.appstoreagent", "cache:com.apple.SoftwareUpdate", "~/Library/iTunes/iPhone Software Updates", "~/Library/iTunes/iPad Software Updates"]),
-    known("QuickLook, network and Mail caches", SystemJunk, Safe, &["cache:com.apple.QuickLook.thumbnailcache", "cache:com.apple.quicklookd", "cache:com.apple.nsurlsessiond", "cache:com.apple.mail"]),
-    known("Mail downloads", SystemJunk, Caution, &["~/Library/Containers/com.apple.mail/Data/Library/Mail Downloads"]),
-    // Window positions, and in some apps the text of documents never saved.
-    known("Saved application state", SystemJunk, Caution, &["~/Library/Saved Application State"]),
-    known("Xcode device support", MobileBackup, Safe, &["~/Library/Developer/Xcode/iOS DeviceSupport", "~/Library/Developer/Xcode/watchOS DeviceSupport", "~/Library/Developer/Xcode/tvOS DeviceSupport", "~/Library/Developer/Xcode/visionOS DeviceSupport", "~/Library/Developer/Xcode/macOS DeviceSupport", "~/Library/Developer/Shared/Documentation/DocSets"]),
-    // --- Windows ---
-    known("Crash dumps and error reports", SystemJunk, Safe, &["local:CrashDumps", "local:Microsoft/Windows/WER"]),
-    known("Internet cache", SystemJunk, Safe, &["local:Microsoft/Windows/INetCache"]),
-];
+/// The built-in rules with every `.toml` file of `user_dir` over them, in the
+/// order of the files' names.
+fn load_from(user_dir: &Path) -> Result<Vec<CacheRule>> {
+    let mut rules = parse(BUILT_IN).context("built-in caches.toml")?;
+    let mut files: Vec<PathBuf> = crate::scanner::walker::children(user_dir)
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "toml"))
+        .collect();
+    files.sort();
+    for file in files {
+        let text = std::fs::read_to_string(&file)
+            .with_context(|| format!("could not read {}", file.display()))?;
+        overlay(
+            &mut rules,
+            parse(&text).with_context(|| format!("invalid rule file {}", file.display()))?,
+        );
+    }
+    Ok(rules)
+}
+
+static RULES: RwLock<Option<Arc<Vec<CacheRule>>>> = RwLock::new(None);
+
+/// Read the rule files. Called when the config is, so that a mistake in one is
+/// reported before anything is scanned.
+pub fn load(user_dir: &Path) -> Result<()> {
+    let rules = Arc::new(load_from(user_dir)?);
+    *RULES.write().unwrap_or_else(PoisonError::into_inner) = Some(rules);
+    Ok(())
+}
+
+fn rules_in_use() -> Arc<Vec<CacheRule>> {
+    let loaded = RULES.read().unwrap_or_else(PoisonError::into_inner).clone();
+    loaded.unwrap_or_else(|| Arc::new(parse(BUILT_IN).unwrap_or_default()))
+}
 
 /// Where the templates' roots are on this machine.
 struct Roots {
@@ -271,8 +167,8 @@ impl Roots {
         }
     }
 
-    fn places<'a>(&'a self, row: &'a Known) -> impl Iterator<Item = PathBuf> + 'a {
-        row.places.iter().flat_map(|place| self.resolve(place))
+    fn places<'a>(&'a self, row: &'a CacheRule) -> impl Iterator<Item = PathBuf> + 'a {
+        row.paths.iter().flat_map(|place| self.resolve(place))
     }
 }
 
@@ -293,7 +189,10 @@ pub fn cache_roots() -> Vec<PathBuf> {
 /// Every path the table names on this machine, whether it exists or not.
 pub fn all_places() -> Vec<PathBuf> {
     let roots = Roots::here();
-    TABLE.iter().flat_map(|row| roots.places(row)).collect()
+    rules_in_use()
+        .iter()
+        .flat_map(|row| roots.places(row))
+        .collect()
 }
 
 /// The directories of one category.
@@ -302,11 +201,11 @@ struct KnownDirsRule(Category);
 impl CleanupRule for KnownDirsRule {
     fn name(&self) -> &'static str {
         match self.0 {
-            PackageCache => "Package manager caches",
-            LlmModels => "Model caches",
-            BrowserCache => "Browser caches",
-            IdeCache => "Editor caches",
-            AppCache => "App caches",
+            Category::PackageCache => "Package manager caches",
+            Category::LlmModels => "Model caches",
+            Category::BrowserCache => "Browser caches",
+            Category::IdeCache => "Editor caches",
+            Category::AppCache => "App caches",
             _ => "Known caches",
         }
     }
@@ -316,12 +215,12 @@ impl CleanupRule for KnownDirsRule {
     }
 
     fn scan(&self, _config: &Config) -> Vec<ScannedEntry> {
-        scan(&Roots::here(), self.0)
+        scan(&Roots::here(), &rules_in_use(), self.0)
     }
 }
 
-fn scan(roots: &Roots, category: Category) -> Vec<ScannedEntry> {
-    let mut found: Vec<(PathBuf, &Known)> = TABLE
+fn scan(roots: &Roots, rules: &[CacheRule], category: Category) -> Vec<ScannedEntry> {
+    let mut found: Vec<(PathBuf, &CacheRule)> = rules
         .iter()
         .filter(|row| row.category == category)
         .flat_map(|row| roots.places(row).map(move |path| (path, row)))
@@ -333,7 +232,9 @@ fn scan(roots: &Roots, category: Category) -> Vec<ScannedEntry> {
 
     found
         .into_par_iter()
-        .filter_map(|(path, row)| ScannedEntry::measured(path, row.category, row.safety, row.name))
+        .filter_map(|(path, row)| {
+            ScannedEntry::measured(path, row.category, row.safety, row.name.as_str())
+        })
         .collect()
 }
 
@@ -346,15 +247,11 @@ fn identity(path: &Path) -> PathBuf {
 }
 
 pub fn rules() -> Vec<Box<dyn CleanupRule>> {
-    let mut categories: Vec<Category> = Vec::new();
-    for row in TABLE {
-        if !categories.contains(&row.category) {
-            categories.push(row.category);
-        }
-    }
-    categories
-        .into_iter()
-        .map(|c| Box::new(KnownDirsRule(c)) as Box<dyn CleanupRule>)
+    // One per category, used by a rule or not: the user's files may add rules
+    // to any, after this list is made.
+    Category::ALL
+        .iter()
+        .map(|c| Box::new(KnownDirsRule(*c)) as Box<dyn CleanupRule>)
         .collect()
 }
 
@@ -402,29 +299,31 @@ mod tests {
         std::fs::write(store.join("blob"), vec![1u8; 8192]).expect("file");
         let mut r = roots(tmp.path());
         r.caches = vec![tmp.path().join(".cache"), tmp.path().join("./.cache")];
-        assert_eq!(scan(&r, PackageCache).len(), 1);
+        assert_eq!(
+            scan(&r, &parse(BUILT_IN).expect("rules"), Category::PackageCache).len(),
+            1
+        );
+    }
+
+    fn built_in() -> Vec<CacheRule> {
+        parse(BUILT_IN).expect("caches.toml")
     }
 
     #[test]
-    fn no_place_is_listed_twice_and_every_template_is_understood() {
+    fn the_built_in_rules_name_every_rule_and_place_once() {
         let mut seen = rustc_hash::FxHashSet::default();
-        for row in TABLE {
-            assert!(!row.places.is_empty(), "{} has no place", row.name);
-            for place in row.places {
-                assert!(seen.insert(*place), "{place} is listed twice");
-                assert!(
-                    ["cache:", "local:", "roaming:", "~/", "$"]
-                        .iter()
-                        .any(|p| place.starts_with(p)),
-                    "{place}"
-                );
+        for rule in built_in() {
+            assert!(seen.insert(rule.name.clone()), "{} twice", rule.name);
+            assert_ne!(rule.paths, Vec::<String>::new(), "{}", rule.name);
+            for path in rule.paths {
+                assert!(seen.insert(path.clone()), "{path} is listed twice");
             }
         }
     }
 
     #[test]
-    fn no_row_names_a_directory_that_keeps_credentials_or_settings() {
-        for place in TABLE.iter().flat_map(|row| row.places) {
+    fn no_built_in_rule_names_a_directory_that_keeps_credentials_or_settings() {
+        for path in built_in().iter().flat_map(|r| &r.paths) {
             for kept in [
                 "~/.gem",
                 "~/.dotnet",
@@ -443,8 +342,76 @@ mod tests {
                 "$HF_HOME",
                 "$GRADLE_USER_HOME",
             ] {
-                assert_ne!(*place, kept);
+                assert_ne!(path, kept);
             }
+        }
+    }
+
+    #[test]
+    fn the_users_files_add_replace_and_turn_off_rules() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("mine.toml"),
+            r#"
+            [[cache]]
+            name = "Acme builds"
+            category = "build"
+            safety = "caution"
+            paths = ["~/.acme/builds"]
+
+            [[cache]]
+            name = "npm cache"
+            category = "cache"
+            safety = "caution"
+            paths = ["~/.npm/_cacache"]
+
+            [[cache]]
+            name = "Bun cache"
+            category = "cache"
+            safety = "safe"
+            paths = []
+            "#,
+        )
+        .expect("file");
+        std::fs::write(tmp.path().join("notes.txt"), "not a rule file").expect("file");
+
+        let rules = load_from(tmp.path()).expect("rules");
+        let find = |name: &str| rules.iter().filter(|r| r.name == name).collect::<Vec<_>>();
+        assert_eq!(find("Acme builds")[0].category, Category::BuildArtifact);
+        assert_eq!(find("npm cache").len(), 1);
+        assert_eq!(find("npm cache")[0].safety, SafetyLevel::Caution);
+        assert!(find("Bun cache").is_empty());
+        assert_eq!(rules.len(), built_in().len());
+    }
+
+    #[test]
+    fn a_mistake_in_a_rule_file_is_an_error_that_names_it() {
+        let rule = |body: &str| format!("[[cache]]\nname = \"x\"\n{body}");
+        for (body, says) in [
+            (
+                "category = \"cahce\"\nsafety = \"safe\"\npaths = []",
+                "cahce",
+            ),
+            (
+                "category = \"cache\"\nsafety = \"error\"\npaths = []",
+                "safety",
+            ),
+            ("category = \"cache\"\nsafety = \"safe\"\npath = []", "path"),
+            (
+                "category = \"cache\"\nsafety = \"safe\"\npaths = [\"/etc\"]",
+                "/etc",
+            ),
+            (
+                "category = \"cache\"\nsafety = \"safe\"\npaths = [\"~/\"]",
+                "~/",
+            ),
+            (
+                "category = \"cache\"\nsafety = \"safe\"\npaths = [\"~/a/../..\"]",
+                "..",
+            ),
+        ] {
+            let error = format!("{:#}", parse(&rule(body)).expect_err(body));
+            assert!(error.contains(says), "{error}");
         }
     }
 }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::scanner::entry::SafetyLevel;
+use crate::scanner::entry::{Category, SafetyLevel};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -291,7 +291,13 @@ impl Config {
             .join("config.toml")
     }
 
+    /// Where the user's own rule files are.
+    pub fn rules_dir() -> PathBuf {
+        Self::config_path().with_file_name("rules")
+    }
+
     pub fn load() -> Result<Self> {
+        crate::rules::known_dirs::load(&Self::rules_dir())?;
         let path = Self::config_path();
         if path.exists() {
             let contents = std::fs::read_to_string(&path)?;
@@ -323,7 +329,7 @@ impl Config {
         ];
         for (list, names) in lists {
             for name in names {
-                if Self::parse_category(name).is_none() {
+                if Category::from_arg(name).is_none() {
                     bail!("{list}: unknown category \"{name}\"; see `sweeprs categories`");
                 }
             }
@@ -361,8 +367,7 @@ impl Config {
         Ok(())
     }
 
-    pub fn is_category_enabled(&self, category: crate::scanner::entry::Category) -> bool {
-        use crate::scanner::entry::Category;
+    pub fn is_category_enabled(&self, category: Category) -> bool {
         match category {
             Category::PackageCache => self.categories.enabled.package_cache,
             Category::BuildArtifact => self.categories.enabled.build_artifact,
@@ -390,55 +395,24 @@ impl Config {
         }
     }
 
-    /// Parse a category name string (as used in CLI args / config) into a `Category`.
-    pub fn parse_category(name: &str) -> Option<crate::scanner::entry::Category> {
-        use crate::scanner::entry::Category;
-        match name {
-            "cache" => Some(Category::PackageCache),
-            "build" => Some(Category::BuildArtifact),
-            "deps" => Some(Category::InstalledDeps),
-            "browser" => Some(Category::BrowserCache),
-            "ide" => Some(Category::IdeCache),
-            "toolchain" => Some(Category::Toolchain),
-            "docker" => Some(Category::Docker),
-            "logs" => Some(Category::LogFile),
-            "trash" => Some(Category::Trash),
-            "downloads" => Some(Category::OldDownload),
-            "large-files" => Some(Category::LargeFile),
-            "duplicates" => Some(Category::Duplicate),
-            "macos" => Some(Category::MacosSpecific),
-            "linux" => Some(Category::LinuxSpecific),
-            "app-cache" => Some(Category::AppCache),
-            "system-junk" => Some(Category::SystemJunk),
-            "mobile-backup" => Some(Category::MobileBackup),
-            "llm" | "llm-models" => Some(Category::LlmModels),
-            "simulator" | "simulators" => Some(Category::Simulator),
-            "ai" | "ai-tools" => Some(Category::AiTools),
-            "agent-sessions" | "agent-session" | "sessions" => Some(Category::AgentSession),
-            "stale-project" | "stale-projects" => Some(Category::StaleProject),
-            "agent-leftovers" | "leftovers" => Some(Category::AgentLeftovers),
-            _ => None,
-        }
-    }
-
     /// The categories a bare `clean` covers: the configured list, or every
     /// category, minus `exclude_clean_categories` and disabled ones.
-    pub fn default_clean_categories(&self) -> Vec<crate::scanner::entry::Category> {
+    pub fn default_clean_categories(&self) -> Vec<Category> {
         // Parse the exclude list into a set for O(1) lookup
         let excludes: rustc_hash::FxHashSet<_> = self
             .general
             .exclude_clean_categories
             .iter()
-            .filter_map(|s| Self::parse_category(s))
+            .filter_map(|s| Category::from_arg(s))
             .collect();
 
         let listed: Vec<_> = if self.general.default_clean_categories.is_empty() {
-            crate::scanner::entry::Category::ALL.to_vec()
+            Category::ALL.to_vec()
         } else {
             self.general
                 .default_clean_categories
                 .iter()
-                .filter_map(|s| Self::parse_category(s))
+                .filter_map(|s| Category::from_arg(s))
                 .collect()
         };
         listed
@@ -448,11 +422,11 @@ impl Config {
     }
 
     /// Get the auto-clean categories from config.
-    pub fn auto_clean_categories(&self) -> Vec<crate::scanner::entry::Category> {
+    pub fn auto_clean_categories(&self) -> Vec<Category> {
         self.monitor
             .auto_clean_categories
             .iter()
-            .filter_map(|s| Self::parse_category(s))
+            .filter_map(|s| Category::from_arg(s))
             .collect()
     }
 
@@ -478,7 +452,6 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scanner::entry::Category;
 
     fn parse(text: &str) -> Config {
         toml::from_str(text).expect("toml")

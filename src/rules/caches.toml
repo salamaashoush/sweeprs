@@ -1,0 +1,1087 @@
+# Every cache and download directory sweeprs knows by name.
+#
+# This file is built into the program. Files in the `rules` directory beside
+# your config.toml have the same format and are read after it: a [[cache]] with
+# a new name adds a rule, one with a name used here replaces that rule, and
+# `paths = []` turns it off.
+#
+# A path is a template, so one rule serves every system:
+#
+#   cache:x    x in the system's cache directory (~/Library/Caches,
+#              $XDG_CACHE_HOME) and in ~/.cache
+#   ~/x        x in the home directory
+#   $VAR/x     x in the directory the variable names, when it is set
+#   local:x    x in %LOCALAPPDATA%, on Windows
+#   roaming:x  x in %APPDATA%, on Windows
+#
+# safety = "safe" means nothing is lost but time. A directory that also holds
+# what a person made or installed by hand is not safe, and a rule names only the
+# part of it that comes back: ~/.gem has credentials in it, ~/.dotnet is the SDK
+# itself, ~/.cache/huggingface has the access token.
+
+# JavaScript
+
+[[cache]]
+name = "npm cache"
+category = "cache"
+safety = "safe"
+paths = [
+  "~/.npm/_cacache",
+  "~/.npm/_npx",
+  "~/.npm/_logs",
+  "local:npm-cache",
+  "$npm_config_cache/_cacache",
+  "$NPM_CONFIG_CACHE/_cacache",
+]
+
+[[cache]]
+name = "Yarn cache"
+category = "cache"
+safety = "safe"
+paths = [
+  "cache:Yarn",
+  "cache:yarn",
+  "local:Yarn/Cache",
+  "$YARN_CACHE_FOLDER",
+  "~/.yarn/berry/cache",
+  "local:Yarn/Berry/cache",
+]
+
+[[cache]]
+name = "pnpm store"
+category = "cache"
+safety = "safe"
+paths = [
+  "~/Library/pnpm/store",
+  "~/.local/share/pnpm/store",
+  "local:pnpm/store",
+  "local:pnpm-cache",
+  "cache:pnpm",
+  "$PNPM_HOME/store",
+  "~/.pnpm-store",
+]
+
+[[cache]]
+name = "Bun cache"
+category = "cache"
+safety = "safe"
+paths = ["~/.bun/install/cache", "$BUN_INSTALL_CACHE_DIR"]
+
+[[cache]]
+name = "Deno cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:deno", "local:deno", "$DENO_DIR"]
+
+[[cache]]
+name = "Corepack cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:node/corepack"]
+
+[[cache]]
+name = "node-gyp headers"
+category = "cache"
+safety = "safe"
+paths = ["cache:node-gyp", "local:node-gyp/Cache", "~/.node-gyp", "~/.electron-gyp"]
+
+[[cache]]
+name = "TypeScript type acquisition cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:typescript", "local:Microsoft/TypeScript"]
+
+[[cache]]
+name = "Turborepo cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:turbo", "~/.turbo/cache"]
+
+[[cache]]
+name = "Nx cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:nx"]
+
+[[cache]]
+name = "Prisma engines"
+category = "cache"
+safety = "safe"
+paths = ["cache:prisma"]
+
+[[cache]]
+name = "Expo caches"
+category = "cache"
+safety = "safe"
+paths = [
+  "~/.expo/android-apk-cache",
+  "~/.expo/ios-simulator-app-cache",
+  "~/.expo/native-modules-cache",
+  "~/.expo/schema-cache",
+  "~/.expo/template-cache",
+  "~/.expo/versions-cache",
+]
+
+# Rust
+
+[[cache]]
+name = "Cargo registry"
+category = "cache"
+safety = "safe"
+paths = [
+  "~/.cargo/registry/cache",
+  "~/.cargo/registry/src",
+  "$CARGO_HOME/registry/cache",
+  "$CARGO_HOME/registry/src",
+]
+
+[[cache]]
+name = "Cargo git dependencies"
+category = "cache"
+safety = "safe"
+paths = [
+  "~/.cargo/git/checkouts",
+  "~/.cargo/git/db",
+  "$CARGO_HOME/git/checkouts",
+  "$CARGO_HOME/git/db",
+]
+
+[[cache]]
+name = "sccache"
+category = "cache"
+safety = "safe"
+paths = ["cache:sccache", "cache:Mozilla.sccache", "local:Mozilla/sccache", "$SCCACHE_DIR"]
+
+# Go
+
+[[cache]]
+name = "Go module cache"
+category = "cache"
+safety = "safe"
+paths = ["~/go/pkg/mod", "$GOPATH/pkg/mod", "$GOMODCACHE"]
+
+[[cache]]
+name = "Go build cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:go-build", "local:go-build", "$GOCACHE"]
+
+[[cache]]
+name = "golangci-lint cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:golangci-lint", "local:golangci-lint"]
+
+# Python
+
+[[cache]]
+name = "pip cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:pip", "local:pip/Cache", "$PIP_CACHE_DIR"]
+
+[[cache]]
+name = "uv cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:uv", "local:uv/cache", "$UV_CACHE_DIR"]
+
+[[cache]]
+name = "Poetry cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:pypoetry/cache", "cache:pypoetry/artifacts", "local:pypoetry/Cache"]
+
+[[cache]]
+name = "PDM cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:pdm", "local:pdm/pdm/Cache"]
+
+[[cache]]
+name = "pipenv cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:pipenv", "local:pipenv/pipenv/Cache"]
+
+[[cache]]
+name = "pre-commit environments"
+category = "cache"
+safety = "safe"
+paths = ["cache:pre-commit", "cache:prek"]
+
+[[cache]]
+name = "pyenv downloads"
+category = "cache"
+safety = "safe"
+paths = ["~/.pyenv/cache"]
+
+[[cache]]
+name = "Conda packages"
+category = "cache"
+safety = "safe"
+paths = ["~/.conda/pkgs"]
+
+[[cache]]
+name = "Ruff and mypy caches"
+category = "cache"
+safety = "safe"
+paths = ["cache:ruff", "cache:mypy"]
+
+[[cache]]
+name = "Keras datasets and models"
+category = "cache"
+safety = "caution"
+paths = ["~/.keras/datasets", "~/.keras/models"]
+
+# Java, Kotlin, Android
+
+# Holds what `mvn install` put there too, which no server has.
+[[cache]]
+name = "Maven repository"
+category = "cache"
+safety = "caution"
+paths = ["~/.m2/repository"]
+
+[[cache]]
+name = "Maven wrapper distributions"
+category = "cache"
+safety = "safe"
+paths = ["~/.m2/wrapper/dists"]
+
+[[cache]]
+name = "Gradle caches"
+category = "cache"
+safety = "safe"
+paths = [
+  "~/.gradle/caches",
+  "~/.gradle/native",
+  "~/.gradle/wrapper/dists",
+  "$GRADLE_USER_HOME/caches",
+  "$GRADLE_USER_HOME/wrapper/dists",
+]
+
+[[cache]]
+name = "Gradle daemon logs"
+category = "logs"
+safety = "safe"
+paths = ["~/.gradle/daemon"]
+
+[[cache]]
+name = "Android build cache"
+category = "cache"
+safety = "safe"
+paths = ["~/.android/build-cache", "~/.android/cache"]
+
+[[cache]]
+name = "Coursier cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:coursier", "cache:Coursier", "local:Coursier/cache"]
+
+[[cache]]
+name = "Ivy cache"
+category = "cache"
+safety = "safe"
+paths = ["~/.ivy2/cache"]
+
+[[cache]]
+name = "SDKMAN archives"
+category = "cache"
+safety = "safe"
+paths = ["~/.sdkman/archives", "~/.sdkman/tmp"]
+
+# .NET
+
+[[cache]]
+name = "NuGet packages"
+category = "cache"
+safety = "safe"
+paths = [
+  "~/.nuget/packages",
+  "$NUGET_PACKAGES",
+  "~/.local/share/NuGet/http-cache",
+  "~/.local/share/NuGet/v3-cache",
+  "local:NuGet/v3-cache",
+  "local:NuGet/http-cache",
+]
+
+# Ruby, PHP
+
+[[cache]]
+name = "RubyGems specs"
+category = "cache"
+safety = "safe"
+paths = ["~/.gem/specs"]
+
+[[cache]]
+name = "Bundler cache"
+category = "cache"
+safety = "safe"
+paths = ["~/.bundle/cache"]
+
+[[cache]]
+name = "rbenv downloads"
+category = "cache"
+safety = "safe"
+paths = ["~/.rbenv/cache"]
+
+[[cache]]
+name = "CocoaPods cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:CocoaPods"]
+
+# Cloning every podspec again takes minutes.
+[[cache]]
+name = "CocoaPods spec repos"
+category = "cache"
+safety = "caution"
+paths = ["~/.cocoapods/repos"]
+
+[[cache]]
+name = "Composer cache"
+category = "cache"
+safety = "safe"
+paths = ["~/.composer/cache", "cache:composer", "local:Composer"]
+
+# C, C++, Zig, Bazel, Nix
+
+[[cache]]
+name = "ccache"
+category = "cache"
+safety = "safe"
+paths = ["cache:ccache", "~/.ccache", "local:ccache", "$CCACHE_DIR"]
+
+[[cache]]
+name = "Bazel cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:bazel", "cache:bazelisk"]
+
+[[cache]]
+name = "Zig global cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:zig", "local:zig"]
+
+[[cache]]
+name = "vcpkg archives"
+category = "cache"
+safety = "safe"
+paths = ["cache:vcpkg/archives", "local:vcpkg/archives", "local:vcpkg/downloads"]
+
+[[cache]]
+name = "Conan packages"
+category = "cache"
+safety = "caution"
+paths = ["~/.conan2/p"]
+
+# Swift, Dart, other languages
+
+[[cache]]
+name = "Swift PM cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:org.swift.swiftpm"]
+
+[[cache]]
+name = "Carthage cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:org.carthage.CarthageKit"]
+
+# `hosted` only: `global_packages` and `bin` are tools installed with
+# `dart pub global activate`, which nothing reinstalls on its own.
+[[cache]]
+name = "Dart pub cache"
+category = "cache"
+safety = "safe"
+paths = [
+  "~/.pub-cache/hosted",
+  "~/.pub-cache/git",
+  "local:Pub/Cache/hosted",
+  "$PUB_CACHE/hosted",
+]
+
+[[cache]]
+name = "Dart analysis server"
+category = "cache"
+safety = "safe"
+paths = ["~/.dartServer"]
+
+[[cache]]
+name = "Cabal packages"
+category = "cache"
+safety = "safe"
+paths = ["~/.cabal/packages", "cache:cabal/packages"]
+
+[[cache]]
+name = "Hex packages"
+category = "cache"
+safety = "safe"
+paths = ["~/.hex/packages", "cache:rebar3/hex"]
+
+[[cache]]
+name = "opam downloads"
+category = "cache"
+safety = "safe"
+paths = ["~/.opam/download-cache"]
+
+[[cache]]
+name = "Julia compiled code"
+category = "cache"
+safety = "safe"
+paths = ["~/.julia/compiled"]
+
+# Tool managers
+
+# `~/.local/share/mise` is not here: `toolchain.rs` goes through it version
+# by version, so the tools in use survive.
+[[cache]]
+name = "mise cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:mise", "$MISE_CACHE_DIR"]
+
+[[cache]]
+name = "asdf downloads"
+category = "cache"
+safety = "safe"
+paths = ["~/.asdf/downloads"]
+
+[[cache]]
+name = "Homebrew downloads"
+category = "cache"
+safety = "safe"
+paths = ["cache:Homebrew", "$HOMEBREW_CACHE"]
+
+[[cache]]
+name = "Scoop downloads"
+category = "cache"
+safety = "safe"
+paths = ["~/scoop/cache"]
+
+[[cache]]
+name = "winget downloads"
+category = "cache"
+safety = "safe"
+paths = ["local:Temp/WinGet"]
+
+# Cloud and infrastructure
+
+[[cache]]
+name = "gcloud logs and cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:gcloud", "~/.config/gcloud/logs"]
+
+[[cache]]
+name = "AWS CLI cache"
+category = "cache"
+safety = "safe"
+paths = ["~/.aws/cli/cache"]
+
+[[cache]]
+name = "Azure CLI caches"
+category = "cache"
+safety = "safe"
+paths = ["~/.azure/commands", "~/.azure/logs"]
+
+[[cache]]
+name = "Terraform plugin cache"
+category = "cache"
+safety = "safe"
+paths = ["~/.terraform.d/plugin-cache", "$TF_PLUGIN_CACHE_DIR"]
+
+[[cache]]
+name = "Helm cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:helm", "local:Temp/helm"]
+
+[[cache]]
+name = "kubectl discovery cache"
+category = "cache"
+safety = "safe"
+paths = ["~/.kube/cache/discovery", "~/.kube/cache/http"]
+
+[[cache]]
+name = "Minikube cache"
+category = "cache"
+safety = "safe"
+paths = ["~/.minikube/cache"]
+
+[[cache]]
+name = "Docker buildx cache"
+category = "cache"
+safety = "safe"
+paths = ["~/.docker/buildx/cache", "~/.docker/desktop/cache"]
+
+[[cache]]
+name = "Podman cache"
+category = "docker"
+safety = "safe"
+paths = ["cache:containers"]
+
+[[cache]]
+name = "Lima images"
+category = "docker"
+safety = "safe"
+paths = ["cache:lima", "cache:colima"]
+
+[[cache]]
+name = "Vagrant temporary boxes"
+category = "docker"
+safety = "safe"
+paths = ["~/.vagrant.d/tmp"]
+
+# Browsers and runtimes that test tools download
+
+[[cache]]
+name = "Playwright browsers"
+category = "cache"
+safety = "safe"
+paths = [
+  "cache:ms-playwright",
+  "local:ms-playwright",
+  "cache:ms-playwright-mcp",
+  "$PLAYWRIGHT_BROWSERS_PATH",
+]
+
+[[cache]]
+name = "Puppeteer browsers"
+category = "cache"
+safety = "safe"
+paths = ["cache:puppeteer", "$PUPPETEER_CACHE_DIR"]
+
+[[cache]]
+name = "Cypress binaries"
+category = "cache"
+safety = "safe"
+paths = ["cache:Cypress", "local:Cypress/Cache"]
+
+[[cache]]
+name = "Selenium drivers"
+category = "cache"
+safety = "safe"
+paths = ["cache:selenium"]
+
+[[cache]]
+name = "Electron downloads"
+category = "cache"
+safety = "safe"
+paths = [
+  "cache:electron",
+  "cache:electron-builder",
+  "local:electron/Cache",
+  "local:electron-builder/Cache",
+]
+
+[[cache]]
+name = "ferridriver bytecode cache"
+category = "cache"
+safety = "safe"
+paths = ["cache:ferridriver/bytecode"]
+
+# Models and agents
+
+[[cache]]
+name = "Hugging Face models and datasets"
+category = "llm"
+safety = "caution"
+paths = [
+  "cache:huggingface/hub",
+  "cache:huggingface/datasets",
+  "cache:huggingface/xet",
+  "cache:huggingface/assets",
+  "$HF_HOME/hub",
+  "$HF_HOME/datasets",
+  "$HF_HOME/xet",
+  "$HF_HUB_CACHE",
+]
+
+[[cache]]
+name = "llama.cpp models"
+category = "llm"
+safety = "caution"
+paths = ["cache:llama.cpp"]
+
+[[cache]]
+name = "Whisper models"
+category = "llm"
+safety = "caution"
+paths = ["cache:whisper"]
+
+[[cache]]
+name = "PyTorch hub"
+category = "llm"
+safety = "caution"
+paths = ["cache:torch", "$TORCH_HOME"]
+
+[[cache]]
+name = "ModelScope models"
+category = "llm"
+safety = "caution"
+paths = ["cache:modelscope"]
+
+[[cache]]
+name = "Kaggle downloads"
+category = "llm"
+safety = "caution"
+paths = ["cache:kagglehub", "~/.kaggle/cache"]
+
+[[cache]]
+name = "vLLM cache"
+category = "llm"
+safety = "safe"
+paths = ["cache:vllm"]
+
+[[cache]]
+name = "Triton cache"
+category = "llm"
+safety = "safe"
+paths = ["~/.triton/cache"]
+
+[[cache]]
+name = "NLTK, spaCy and tiktoken data"
+category = "llm"
+safety = "safe"
+paths = ["cache:tiktoken", "cache:spacy", "~/nltk_data"]
+
+[[cache]]
+name = "Weights & Biases cache"
+category = "llm"
+safety = "safe"
+paths = ["cache:wandb"]
+
+[[cache]]
+name = "GPT4All models"
+category = "llm"
+safety = "caution"
+paths = ["cache:gpt4all"]
+
+[[cache]]
+name = "LM Studio models"
+category = "llm"
+safety = "caution"
+paths = ["cache:lm-studio/models", "~/.lmstudio/models"]
+
+[[cache]]
+name = "Jan models"
+category = "llm"
+safety = "caution"
+paths = ["~/jan/models", "~/.jan/models"]
+
+# The apps' own data has the chats in it.
+[[cache]]
+name = "LLM desktop app data (chats)"
+category = "llm"
+safety = "danger"
+paths = [
+  "~/Library/Application Support/LM Studio",
+  "~/Library/Application Support/nomic.ai",
+  "~/Library/Application Support/Jan",
+  "~/.local/share/nomic.ai",
+  "roaming:LM Studio",
+  "local:nomic.ai",
+  "roaming:Jan",
+]
+
+[[cache]]
+name = "Agent browser downloads"
+category = "ai"
+safety = "caution"
+paths = ["~/.agent-browser/browsers", "cache:chrome-devtools-mcp"]
+
+[[cache]]
+name = "Codex runtimes"
+category = "ai"
+safety = "safe"
+paths = ["cache:codex-runtimes"]
+
+# Editors
+
+[[cache]]
+name = "Xcode caches"
+category = "ide"
+safety = "safe"
+paths = [
+  "cache:com.apple.dt.Xcode",
+  "~/Library/Developer/Xcode/Products",
+  "~/Library/Developer/Xcode/DocumentationIndex",
+  "~/Library/Developer/Xcode/DocumentationCache",
+  "~/Library/Developer/Xcode/UserData/IB Support",
+  "~/Library/Developer/CoreSimulator/Caches",
+  "~/Library/Developer/XCPGDevices",
+  "~/Library/Developer/XCTestDevices",
+]
+
+[[cache]]
+name = "Zed cache"
+category = "ide"
+safety = "safe"
+paths = [
+  "cache:dev.zed.Zed",
+  "cache:Zed",
+  "cache:zed",
+  "~/Library/Application Support/Zed/node/cache",
+]
+
+[[cache]]
+name = "Sublime Text cache"
+category = "ide"
+safety = "safe"
+paths = ["cache:com.sublimetext.4", "cache:sublime-text", "local:Sublime Text/Cache"]
+
+[[cache]]
+name = "Neovim cache"
+category = "ide"
+safety = "safe"
+paths = ["cache:nvim", "local:Temp/nvim"]
+
+# Browsers
+
+[[cache]]
+name = "Chrome cache"
+category = "browser"
+safety = "safe"
+paths = ["cache:Google/Chrome", "cache:google-chrome", "cache:chromium", "cache:Chromium"]
+
+[[cache]]
+name = "Firefox cache"
+category = "browser"
+safety = "safe"
+paths = ["cache:Firefox", "cache:mozilla/firefox", "local:Mozilla/Firefox/Profiles"]
+
+[[cache]]
+name = "Safari cache"
+category = "browser"
+safety = "safe"
+paths = ["cache:com.apple.Safari"]
+
+[[cache]]
+name = "Arc cache"
+category = "browser"
+safety = "safe"
+paths = ["cache:company.thebrowser.Browser", "cache:Arc"]
+
+[[cache]]
+name = "Dia cache"
+category = "browser"
+safety = "safe"
+paths = ["cache:company.thebrowser.dia", "cache:Dia"]
+
+[[cache]]
+name = "Brave cache"
+category = "browser"
+safety = "safe"
+paths = ["cache:BraveSoftware/Brave-Browser"]
+
+[[cache]]
+name = "Microsoft Edge cache"
+category = "browser"
+safety = "safe"
+paths = ["cache:Microsoft Edge", "cache:microsoft-edge"]
+
+[[cache]]
+name = "Opera cache"
+category = "browser"
+safety = "safe"
+paths = ["cache:com.operasoftware.Opera", "cache:opera"]
+
+[[cache]]
+name = "Vivaldi cache"
+category = "browser"
+safety = "safe"
+paths = ["cache:Vivaldi", "cache:vivaldi"]
+
+[[cache]]
+name = "Zen cache"
+category = "browser"
+safety = "safe"
+paths = ["cache:zen"]
+
+# Apps
+
+[[cache]]
+name = "Microsoft Teams"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:com.microsoft.teams2", "cache:ms-teams"]
+
+[[cache]]
+name = "Spotify"
+category = "app-cache"
+safety = "safe"
+paths = [
+  "cache:com.spotify.client",
+  "cache:spotify",
+  "local:Spotify/Storage",
+  "local:Spotify/Data",
+]
+
+[[cache]]
+name = "Zoom"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:us.zoom.xos", "cache:zoom"]
+
+[[cache]]
+name = "Telegram"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:ru.keepcoder.Telegram", "cache:TelegramDesktop"]
+
+[[cache]]
+name = "WhatsApp"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:net.whatsapp.WhatsApp"]
+
+[[cache]]
+name = "Figma"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:com.figma.Desktop", "cache:com.figma.agent"]
+
+[[cache]]
+name = "Notion"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:notion.id"]
+
+[[cache]]
+name = "Linear"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:com.linear"]
+
+[[cache]]
+name = "1Password"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:com.1password.1password"]
+
+[[cache]]
+name = "Postman"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:com.postmanlabs.mac"]
+
+[[cache]]
+name = "Docker Desktop"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:com.docker.docker"]
+
+[[cache]]
+name = "Obsidian"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:md.obsidian"]
+
+[[cache]]
+name = "Canva"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:com.canva.CanvaDesktop"]
+
+[[cache]]
+name = "Grammarly"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:com.grammarly.ProjectLlama"]
+
+[[cache]]
+name = "Raycast"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:com.raycast.macos"]
+
+[[cache]]
+name = "Unity editor cache"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:com.unity3d.UnityEditor", "~/Library/Unity/cache", "local:Unity/cache"]
+
+[[cache]]
+name = "Steam caches"
+category = "app-cache"
+safety = "safe"
+paths = [
+  "cache:com.valvesoftware.steam",
+  "~/Library/Application Support/Steam/steamapps/shadercache",
+  "~/Library/Application Support/Steam/appcache/httpcache",
+  "~/.local/share/Steam/steamapps/shadercache",
+  "local:Steam/htmlcache",
+]
+
+[[cache]]
+name = "Epic Games Launcher cache"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:com.epicgames.EpicGamesLauncher", "local:EpicGamesLauncher/Saved/webcache"]
+
+[[cache]]
+name = "Shader caches"
+category = "app-cache"
+safety = "safe"
+paths = [
+  "cache:mesa_shader_cache",
+  "cache:mesa_shader_cache_db",
+  "cache:nvidia",
+  "~/.nv/ComputeCache",
+  "cache:radv_builtin_shaders",
+  "local:NVIDIA/DXCache",
+  "local:NVIDIA/GLCache",
+  "local:AMD/DxCache",
+  "local:D3DSCache",
+]
+
+[[cache]]
+name = "Thumbnails and font cache"
+category = "app-cache"
+safety = "safe"
+paths = ["cache:thumbnails", "cache:fontconfig", "cache:man"]
+
+[[cache]]
+name = "AUR helper caches"
+category = "cache"
+safety = "safe"
+paths = ["cache:paru", "cache:yay"]
+
+# macOS
+
+[[cache]]
+name = "Apple Music cache"
+category = "macos"
+safety = "safe"
+paths = ["cache:com.apple.Music"]
+
+[[cache]]
+name = "Podcasts cache"
+category = "macos"
+safety = "safe"
+paths = ["cache:com.apple.podcasts"]
+
+[[cache]]
+name = "iMessage cache"
+category = "macos"
+safety = "safe"
+paths = ["~/Library/Messages/Caches"]
+
+[[cache]]
+name = "iMessage attachments"
+category = "macos"
+safety = "danger"
+paths = ["~/Library/Messages/Attachments"]
+
+[[cache]]
+name = "Apple Maps cache"
+category = "macos"
+safety = "safe"
+paths = ["cache:GeoServices", "cache:com.apple.Maps"]
+
+[[cache]]
+name = "Speech and Siri cache"
+category = "macos"
+safety = "safe"
+paths = [
+  "cache:com.apple.SpeechRecognitionCore",
+  "cache:VoiceServices",
+  "cache:com.apple.parsec",
+  "cache:com.apple.parsecd",
+]
+
+[[cache]]
+name = "iCloud sync cache"
+category = "macos"
+safety = "safe"
+paths = ["cache:com.apple.bird", "cache:CloudKit"]
+
+[[cache]]
+name = "iMovie, Final Cut, Logic and GarageBand caches"
+category = "macos"
+safety = "safe"
+paths = [
+  "cache:com.apple.iMovieApp",
+  "cache:com.apple.FinalCut",
+  "cache:com.apple.logic10",
+  "cache:com.apple.garageband10",
+]
+
+[[cache]]
+name = "GarageBand and Logic libraries"
+category = "macos"
+safety = "danger"
+paths = ["~/Library/Application Support/GarageBand", "~/Library/Application Support/Logic"]
+
+[[cache]]
+name = "Apple audio loops"
+category = "macos"
+safety = "caution"
+paths = ["~/Library/Audio/Apple Loops"]
+
+[[cache]]
+name = "App Store and update downloads"
+category = "system-junk"
+safety = "safe"
+paths = [
+  "cache:com.apple.appstore",
+  "cache:com.apple.appstoreagent",
+  "cache:com.apple.SoftwareUpdate",
+  "~/Library/iTunes/iPhone Software Updates",
+  "~/Library/iTunes/iPad Software Updates",
+]
+
+[[cache]]
+name = "QuickLook, network and Mail caches"
+category = "system-junk"
+safety = "safe"
+paths = [
+  "cache:com.apple.QuickLook.thumbnailcache",
+  "cache:com.apple.quicklookd",
+  "cache:com.apple.nsurlsessiond",
+  "cache:com.apple.mail",
+]
+
+[[cache]]
+name = "Mail downloads"
+category = "system-junk"
+safety = "caution"
+paths = ["~/Library/Containers/com.apple.mail/Data/Library/Mail Downloads"]
+
+# Window positions, and in some apps the text of documents never saved.
+[[cache]]
+name = "Saved application state"
+category = "system-junk"
+safety = "caution"
+paths = ["~/Library/Saved Application State"]
+
+[[cache]]
+name = "Xcode device support"
+category = "mobile-backup"
+safety = "safe"
+paths = [
+  "~/Library/Developer/Xcode/iOS DeviceSupport",
+  "~/Library/Developer/Xcode/watchOS DeviceSupport",
+  "~/Library/Developer/Xcode/tvOS DeviceSupport",
+  "~/Library/Developer/Xcode/visionOS DeviceSupport",
+  "~/Library/Developer/Xcode/macOS DeviceSupport",
+  "~/Library/Developer/Shared/Documentation/DocSets",
+]
+
+# Windows
+
+[[cache]]
+name = "Crash dumps and error reports"
+category = "system-junk"
+safety = "safe"
+paths = ["local:CrashDumps", "local:Microsoft/Windows/WER"]
+
+[[cache]]
+name = "Internet cache"
+category = "system-junk"
+safety = "safe"
+paths = ["local:Microsoft/Windows/INetCache"]
