@@ -318,6 +318,7 @@ fn finalize(entries: Vec<ScannedEntry>, config: &Config) -> ScanResult {
         disk_info: None,
         scan_duration_secs: None,
         scanned_at: None,
+        compared_with: None,
     }
 }
 

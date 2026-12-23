@@ -192,6 +192,7 @@ impl Explorer {
             safety: SafetyLevel::Danger,
             description: format!("Explored: {}", child.name),
             item_count: None,
+            growth: None,
         })
     }
 
@@ -265,6 +266,7 @@ mod tests {
             safety: SafetyLevel::Safe,
             description: path.to_owned(),
             item_count: None,
+            growth: None,
         };
         let entries = [
             entry("/home/u/.cache/zig", 10),

@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use yansi::Paint;
 
-use crate::scanner::entry::{Category, DiskInfo, SafetyLevel, ScanResult, ScannedEntry};
+use crate::scanner::entry::{Category, DiskInfo, Order, SafetyLevel, ScanResult, ScannedEntry};
 use crate::util;
 use crate::virtual_entry;
 
@@ -16,6 +16,7 @@ const ALWAYS_LISTED: usize = 3;
 const MIN_LISTED_SHARE: f64 = 0.01;
 
 const SIZE_COL: usize = 10;
+const GROWTH_COL: usize = 11;
 const BADGE_COL: usize = 7;
 const NAME_COL: usize = 22;
 const BAR_COL: usize = 12;
@@ -143,6 +144,7 @@ fn share_bar(part: u64, whole: u64) -> String {
 /// Group entries by category, largest category first, largest entry first.
 pub fn group_by_category<'a>(
     entries: impl IntoIterator<Item = &'a ScannedEntry>,
+    order: Order,
 ) -> Vec<(Category, Vec<&'a ScannedEntry>)> {
     let mut groups: indexmap::IndexMap<Category, Vec<&'a ScannedEntry>> = indexmap::IndexMap::new();
     for entry in entries {
@@ -150,10 +152,12 @@ pub fn group_by_category<'a>(
     }
     let mut groups: Vec<_> = groups.into_iter().collect();
     for (_, entries) in &mut groups {
-        entries.sort_by_key(|e| std::cmp::Reverse(e.size));
+        entries.sort_by_key(|e| std::cmp::Reverse(order.weight(e.size, e.growth)));
     }
-    groups
-        .sort_by_key(|(_, entries)| std::cmp::Reverse(entries.iter().map(|e| e.size).sum::<u64>()));
+    groups.sort_by_key(|(_, entries)| {
+        let weights = entries.iter().map(|e| order.weight(e.size, e.growth));
+        std::cmp::Reverse(weights.sum::<i64>())
+    });
     groups
 }
 
@@ -314,18 +318,76 @@ fn description_of(entry: &ScannedEntry) -> &str {
 /// Column widths shared by every entry line in one category.
 struct Columns {
     indent: usize,
+    /// Zero when nothing listed grew or shrank enough to say so.
+    growth: usize,
     desc: usize,
     path: usize,
+}
+
+/// `+12.40 GiB`, or nothing for a change too small to matter.
+pub fn growth_label(growth: Option<i64>) -> String {
+    match growth {
+        Some(g) if g.abs() >= ScannedEntry::NOTICEABLE => format!(
+            "{}{}",
+            if g > 0 { '+' } else { '-' },
+            util::human_size(g.unsigned_abs())
+        ),
+        _ => String::new(),
+    }
+}
+
+fn paint_growth(growth: Option<i64>, width: usize) -> String {
+    let label = format!("{:>width$}", growth_label(growth));
+    if growth.is_some_and(|g| g > 0) {
+        label.red().to_string()
+    } else {
+        label.green().to_string()
+    }
+}
+
+/// `Grew 180.00 GiB since Dec 20, mostly ~/Workspace/app/target`
+fn print_growth(result: &ScanResult) {
+    let Some(compared) = result.compared_with else {
+        return;
+    };
+    let mut grown: Vec<&ScannedEntry> = result
+        .entries
+        .iter()
+        .filter(|e| e.grew_noticeably())
+        .collect();
+    grown.sort_by_key(|e| std::cmp::Reverse(e.growth));
+    let since = chrono::DateTime::<chrono::Local>::from(compared.at).format("%b %-d, %H:%M");
+    let first = if compared.is_first_scan {
+        ", the first scan"
+    } else {
+        ""
+    };
+    let Some(most) = grown.first() else {
+        println!("  {}", format!("Nothing grew since {since}{first}").dim());
+        return;
+    };
+    let total: i64 = grown.iter().filter_map(|e| e.growth).sum();
+    println!(
+        "  {} {} {}",
+        "Grew".bold(),
+        util::human_size(total.unsigned_abs()).red(),
+        format!(
+            "since {since}{first}, most of all {}",
+            virtual_entry::display(&most.path)
+        )
+        .dim()
+    );
 }
 
 fn print_entry_line(entry: &ScannedEntry, cols: &Columns, width: Option<usize>) {
     let Columns {
         indent,
+        growth: growth_col,
         desc: desc_col,
         path: path_col,
     } = *cols;
     let path = virtual_entry::display(&entry.path);
-    let fixed = indent + SIZE_COL + 2 + BADGE_COL + 2;
+    let fixed = indent + SIZE_COL + growth_col + 2 + BADGE_COL + 2;
     let description = description_of(entry);
 
     let (desc, path) = match width {
@@ -350,9 +412,10 @@ fn print_entry_line(entry: &ScannedEntry, cols: &Columns, width: Option<usize>) 
     };
 
     println!(
-        "{}{:>SIZE_COL$}  {}  {desc}  {}",
+        "{}{:>SIZE_COL$}{}  {}  {desc}  {}",
         " ".repeat(indent),
         util::human_size(entry.size),
+        paint_growth(entry.growth, growth_col),
         badge(entry.safety),
         path.dim(),
     );
@@ -382,6 +445,11 @@ pub fn print_listing(groups: &[(Category, Vec<&ScannedEntry>)], listing: Listing
         let listed = &entries[..shown];
         let cols = Columns {
             indent,
+            growth: if listed.iter().any(|e| !growth_label(e.growth).is_empty()) {
+                GROWTH_COL
+            } else {
+                0
+            },
             desc: listed
                 .iter()
                 .map(|e| description_of(e).width())
@@ -404,7 +472,7 @@ pub fn print_listing(groups: &[(Category, Vec<&ScannedEntry>)], listing: Listing
             let what = dominant_name(rest).map_or_else(String::new, |n| format!(", mostly {n}"));
             println!(
                 "{}{}",
-                " ".repeat(indent + SIZE_COL + 2),
+                " ".repeat(indent + SIZE_COL + cols.growth + 2),
                 format!(
                     "+ {} more, {}{what}",
                     rest.len(),
@@ -447,16 +515,21 @@ pub fn rule() {
     println!("{}", "─".repeat(width).dim());
 }
 
-pub fn print_table(result: &ScanResult, detail: Detail) {
+pub fn print_table(result: &ScanResult, detail: Detail, order: Order) {
     print_header(result);
 
     if let Some(ref disk) = result.disk_info {
         print_disk_info(disk);
     }
 
-    let groups = group_by_category(&result.entries);
+    let groups = group_by_category(&result.entries, order);
     if groups.is_empty() {
-        println!("\n{}", "Nothing reclaimable found.".dim());
+        println!();
+        if order == Order::Growth {
+            print_growth(result);
+        } else {
+            println!("{}", "Nothing reclaimable found.".dim());
+        }
         return;
     }
 
@@ -472,6 +545,7 @@ pub fn print_table(result: &ScanResult, detail: Detail) {
     rule();
     let all: Vec<&ScannedEntry> = result.entries.iter().collect();
     print_totals(&all, groups.len(), " reclaimable");
+    print_growth(result);
     let mut hints = Vec::new();
     let truncated = groups.iter().any(|(_, entries)| {
         let total = entries.iter().map(|e| e.size).sum();
@@ -626,6 +700,7 @@ mod tests {
             safety: SafetyLevel::Safe,
             description: String::new(),
             item_count: None,
+            growth: None,
         }
     }
 

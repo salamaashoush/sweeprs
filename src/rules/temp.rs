@@ -377,6 +377,7 @@ fn entries_in(surveyor: &Surveyor<'_>, root: &Root) -> Vec<ScannedEntry> {
         safety,
         description,
         item_count,
+        growth: None,
     };
     let sized: Vec<(Offer, u64)> = surveyor
         .offers_in(root)

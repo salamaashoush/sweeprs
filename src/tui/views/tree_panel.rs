@@ -46,6 +46,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     // Ensure check states are cached before we borrow tree immutably.
     app.tree.ensure_check_cache();
 
+    let show_growth = app.tree.has_growth();
     let lines: Vec<Line<'_>> = window
         .iter()
         .enumerate()
@@ -54,12 +55,19 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
             let is_cursor = abs_index == app.cursor;
 
             match *row {
-                RowRef::Category(ci) => {
-                    render_category_row(&app.tree, ci, is_cursor, total_reclaimable, width)
+                RowRef::Category(ci) => render_category_row(
+                    &app.tree,
+                    ci,
+                    show_growth,
+                    is_cursor,
+                    total_reclaimable,
+                    width,
+                ),
+                RowRef::Group(ci, gi) => {
+                    render_group_row(&app.tree, ci, gi, show_growth, is_cursor, width)
                 }
-                RowRef::Group(ci, gi) => render_group_row(&app.tree, ci, gi, is_cursor, width),
                 RowRef::Entry(ci, gi, ei) => {
-                    render_entry_row(&app.tree, ci, gi, ei, is_cursor, width)
+                    render_entry_row(&app.tree, ci, gi, ei, show_growth, is_cursor, width)
                 }
             }
         })
@@ -92,7 +100,8 @@ fn size_bar(
     Span::styled(bar, Style::default().fg(fill_color))
 }
 
-/// Right-hand columns: item count, size, share bar.
+/// Right-hand columns: growth, item count, size, share bar.
+const GROWTH_COL: usize = 11;
 const COUNT_COL: usize = 9;
 const SIZE_COL: usize = 10;
 const RIGHT_COLS: usize = COUNT_COL + 2 + SIZE_COL + 2 + BAR_WIDTH + 1;
@@ -122,6 +131,7 @@ struct Row<'a> {
     name_style: Style,
     /// Paths keep their end when shortened; labels keep their start.
     keep_end: bool,
+    growth: Option<i64>,
     count: String,
     size: u64,
     size_style: Style,
@@ -129,10 +139,15 @@ struct Row<'a> {
 }
 
 impl Row<'_> {
-    fn render(self, width: usize, is_cursor: bool) -> Line<'static> {
+    fn render(self, width: usize, show_growth: bool, is_cursor: bool) -> Line<'static> {
         use unicode_width::UnicodeWidthStr;
 
-        let name_room = width.saturating_sub(self.prefix.width() + RIGHT_COLS + 1);
+        let growth = if show_growth {
+            format!("{:>GROWTH_COL$}  ", output::growth_label(self.growth))
+        } else {
+            String::new()
+        };
+        let name_room = width.saturating_sub(self.prefix.width() + growth.width() + RIGHT_COLS + 1);
         let name = if self.keep_end {
             output::truncate_start(self.name, name_room)
         } else {
@@ -144,6 +159,10 @@ impl Row<'_> {
             Span::styled(self.prefix, self.prefix_style),
             Span::styled(name, self.name_style),
             Span::raw(" ".repeat(fill + 1)),
+            Span::styled(
+                growth,
+                Style::default().fg(theme::growth_color(self.growth)),
+            ),
             Span::styled(
                 format!("{:>COUNT_COL$}  ", self.count),
                 Style::default().fg(theme::DIM),
@@ -167,6 +186,7 @@ impl Row<'_> {
 fn render_category_row(
     tree: &crate::tui::tree::Tree,
     ci: usize,
+    show_growth: bool,
     is_cursor: bool,
     total_reclaimable: u64,
     width: usize,
@@ -182,18 +202,20 @@ fn render_category_row(
         name: &cat.category.to_string(),
         name_style: Style::default().fg(theme::FG).bold(),
         keep_end: false,
+        growth: cat.growth,
         count: count_label(cat.entry_count, true),
         size: cat.total_size,
         size_style: Style::default().fg(safety_color).bold(),
         bar: size_bar(cat.total_size, total_reclaimable, BAR_WIDTH, safety_color),
     }
-    .render(width, is_cursor)
+    .render(width, show_growth, is_cursor)
 }
 
 fn render_group_row(
     tree: &crate::tui::tree::Tree,
     ci: usize,
     gi: usize,
+    show_growth: bool,
     is_cursor: bool,
     width: usize,
 ) -> Line<'static> {
@@ -214,12 +236,13 @@ fn render_group_row(
         name: &group.name,
         name_style: Style::default().fg(theme::FG),
         keep_end: false,
+        growth: group.growth,
         count: count_label(group.entries.len(), false),
         size: group.total_size,
         size_style: Style::default().fg(safety_color).bold(),
         bar: size_bar(group.total_size, cat.total_size, BAR_WIDTH, safety_color),
     }
-    .render(width, is_cursor)
+    .render(width, show_growth, is_cursor)
 }
 
 fn render_entry_row(
@@ -227,6 +250,7 @@ fn render_entry_row(
     ci: usize,
     gi: usize,
     ei: usize,
+    show_growth: bool,
     is_cursor: bool,
     width: usize,
 ) -> Line<'static> {
@@ -245,10 +269,11 @@ fn render_entry_row(
         name: &virtual_entry::display(&entry.path),
         name_style: Style::default().fg(theme::FG),
         keep_end: true,
+        growth: entry.growth,
         count: String::new(),
         size: entry.size,
         size_style: Style::default().fg(safety_color),
         bar: size_bar(entry.size, group.total_size, BAR_WIDTH, safety_color),
     }
-    .render(width, is_cursor)
+    .render(width, show_growth, is_cursor)
 }

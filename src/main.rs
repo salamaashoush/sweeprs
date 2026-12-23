@@ -3,6 +3,7 @@ mod commands;
 mod config;
 mod filter;
 mod guard;
+mod history;
 mod in_use;
 mod journal;
 mod monitor;
@@ -12,6 +13,7 @@ mod process;
 mod removal;
 mod rules;
 mod scanner;
+mod store;
 mod sys;
 mod tui;
 mod util;
@@ -21,7 +23,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use yansi::Paint;
 
-use scanner::entry::{Category, SafetyLevel};
+use scanner::entry::{Category, Order, SafetyLevel};
 
 #[derive(Parser)]
 #[command(name = "sweeprs", version, about = "Fast disk cleanup TUI")]
@@ -49,6 +51,9 @@ enum Command {
         /// Only show entries at least this large (e.g. 1G, 500M, 100K)
         #[arg(long)]
         min_size: Option<String>,
+        /// Show what grew since then: 12h, 3d, 2w or a date like 2026-12-01
+        #[arg(long, value_name = "WHEN", conflicts_with = "load")]
+        since: Option<String>,
         /// Save scan results to a JSON file
         #[arg(long)]
         save: Option<String>,
@@ -246,18 +251,27 @@ fn main() -> Result<()> {
             filters,
             exclude,
             min_size,
+            since,
             save,
             load,
             verbose,
         }) => {
             let config = load_config(&exclude)?;
+            let since = since
+                .map(|text| history::parse_moment(&text, std::time::SystemTime::now()))
+                .transpose()?;
             let json = json || config.general.output_format == "json";
             let mut result = if let Some(ref load_path) = load {
                 let data = std::fs::read_to_string(load_path)?;
                 serde_json::from_str(&data)?
             } else {
                 let named = category.map(|c| [c]);
-                scanner::scan(&config, named.as_ref().map(<[_; 1]>::as_slice), !json)
+                scanner::scan(
+                    &config,
+                    named.as_ref().map(<[_; 1]>::as_slice),
+                    since,
+                    !json,
+                )
             };
 
             apply_filter(&mut result, &filters, min_size, &config)?;
@@ -268,10 +282,16 @@ fn main() -> Result<()> {
                 eprintln!("Scan results saved to: {save_path}");
             }
 
+            let order = if since.is_some() {
+                result.keep_grown();
+                Order::Growth
+            } else {
+                Order::Size
+            };
             if json {
                 output::print_json(&result)?;
             } else {
-                output::print_table(&result, output::Detail::from_verbose(verbose));
+                output::print_table(&result, output::Detail::from_verbose(verbose), order);
             }
         }
         Some(Command::Clean {
@@ -325,7 +345,7 @@ fn main() -> Result<()> {
                         ..Default::default()
                     }
                 }
-                (None, categories) => scanner::scan(&config, categories.as_deref(), true),
+                (None, categories) => scanner::scan(&config, categories.as_deref(), None, true),
             };
 
             apply_filter(&mut result, &filters, min_size, &config)?;

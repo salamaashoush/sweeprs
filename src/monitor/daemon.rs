@@ -119,7 +119,7 @@ fn run_auto_clean(config: &Config) {
         .filter(|c| config.is_category_enabled(*c))
         .collect();
     let seen_at = std::time::SystemTime::now();
-    let safe_entries: Vec<_> = crate::scanner::scan(config, Some(&categories), false)
+    let safe_entries: Vec<_> = crate::scanner::scan(config, Some(&categories), None, false)
         .entries
         .into_iter()
         .filter(|e| e.safety == SafetyLevel::Safe)

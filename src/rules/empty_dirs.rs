@@ -64,6 +64,7 @@ impl CleanupRule for EmptyDirsRule {
                     safety: SafetyLevel::Caution,
                     description: format!("{count} empty directories in {project}"),
                     item_count: Some(count),
+                    growth: None,
                 })
             })
             .collect()

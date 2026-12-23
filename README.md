@@ -32,6 +32,7 @@ safely with dry-run by default.
 - **Readable output** -- each category lists its largest items with the rest summed into one line, columns fit the terminal width, and colour only goes to a terminal (`NO_COLOR` is honoured)
 - **Parallel scanning** -- rayon-powered concurrent rule execution; run `sweeprs scan` with `SWEEPRS_PROFILE=1` to print per-rule timings, slowest first
 - **Platform optimized** -- uses native OS primitives for fast scanning on each platform
+- **What grew** -- every scan is compared with a week ago, or with any moment you name (`sweeprs scan --since 3d`); in the TUI, `s` puts what grew first
 - **Quick rescans (macOS)** -- what a scan learns about a directory is used again until the system's own change log shows something in it changed; no background process is needed
 - **Confirms what it deletes** -- items with no other copy are named one by one and need the word `delete`; anything offered for being idle or unique that changed since it was listed is kept
 - **Streaming results** -- TUI updates as each rule completes, no waiting for full scan
@@ -677,6 +678,8 @@ src/
   guard.rs           What no rule may ever delete
   in_use.rs          Which files, sockets and directories programs are using
   virtual_entry.rs   Entries that stand for a command, such as `docker:Images`
+  history.rs         How large everything was at earlier scans
+  store.rs           Opening the SQLite databases
   filter.rs          Globs, sizes and excludes
   config.rs          TOML configuration with camelCase alias support
   monitor/           Background daemon (launchd, systemd, Task Scheduler)

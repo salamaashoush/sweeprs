@@ -20,6 +20,7 @@ use rusqlite::{Connection, params};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::store;
 use crate::sys::{self, Change, Position};
 
 /// Longer than this for one tree and looking at the disk is quicker than reading
@@ -335,7 +336,7 @@ fn write_layer<T: Fact>(
         "DELETE FROM facts WHERE volume = ?1 AND kind = ?2 AND path = ?3 AND event <= ?4",
     )?;
     for (path, event) in &layer.outdated {
-        delete.execute(params![volume, T::KIND, text(path), signed(*event)])?;
+        delete.execute(params![volume, T::KIND, text(path), store::signed(*event)])?;
     }
     let mut advance = db.prepare(
         "UPDATE facts SET event = ?5
@@ -346,8 +347,8 @@ fn write_layer<T: Fact>(
             volume,
             T::KIND,
             text(path),
-            signed(saved.event),
-            signed(*at)
+            store::signed(saved.event),
+            store::signed(*at)
         ])?;
     }
     let mut insert = db.prepare(
@@ -358,11 +359,18 @@ fn write_layer<T: Fact>(
          WHERE excluded.event >= facts.event",
     )?;
     let found = layer.found.lock().unwrap_or_else(PoisonError::into_inner);
-    let now = signed(now());
+    let now = store::signed(now());
     for (path, fact) in found.iter() {
         // A name that is not UTF-8 cannot be told from another like it.
         if let (Some(path), Ok(fact)) = (path.to_str(), serde_json::to_string(fact)) {
-            insert.execute(params![volume, T::KIND, path, signed(*at), now, fact])?;
+            insert.execute(params![
+                volume,
+                T::KIND,
+                path,
+                store::signed(*at),
+                now,
+                fact
+            ])?;
         }
     }
     Ok(())
@@ -372,25 +380,9 @@ fn text(path: &Path) -> std::borrow::Cow<'_, str> {
     path.to_string_lossy()
 }
 
-/// `SQLite` has signed integers only. No event id, size or time comes near the
-/// top of the range.
-fn signed(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
-
-fn unsigned(value: i64) -> u64 {
-    u64::try_from(value).unwrap_or(0)
-}
-
-fn connect(store: &Path) -> rusqlite::Result<Connection> {
-    if let Some(dir) = store.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let db = Connection::open(store)?;
-    db.busy_timeout(Duration::from_secs(5))?;
-    db.pragma_update(None, "journal_mode", "WAL")?;
-    db.pragma_update(None, "synchronous", "NORMAL")?;
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+fn connect(path: &Path) -> rusqlite::Result<Connection> {
+    let db = store::open(path)?;
+    let version = store::version(&db)?;
     if version != SCHEMA_VERSION {
         // Everything in here can be measured again.
         db.execute_batch(&format!(
@@ -428,8 +420,8 @@ fn read_layer<T: Fact>(db: &Connection, volume: &str) -> rusqlite::Result<Rows<T
         let fact = serde_json::from_str(row.get_ref(3)?.as_str()?).ok();
         Ok(fact.zip(Some((
             PathBuf::from(row.get::<_, String>(0)?),
-            unsigned(row.get(1)?),
-            unsigned(row.get(2)?),
+            store::unsigned(row.get(1)?),
+            store::unsigned(row.get(2)?),
         ))))
     })?;
     rows.filter_map(Result::transpose)

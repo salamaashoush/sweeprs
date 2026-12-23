@@ -15,6 +15,7 @@ use anyhow::Result;
 use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::config::Config;
+use crate::history::History;
 use crate::platform;
 pub use crate::rules::ScanUpdate;
 use crate::rules::{self, ScanProgress};
@@ -109,11 +110,30 @@ fn with_disk_info<T: Send>(
     })
 }
 
+/// Tell how `result` differs from earlier scans, and keep it for later ones.
+pub fn remember(
+    result: &mut ScanResult,
+    categories: Option<&[Category]>,
+    since: Option<SystemTime>,
+) {
+    if let Some(mut history) = History::open() {
+        history.compare(result, since);
+        history.record(result, categories);
+    }
+}
+
 /// Scan `categories`, or everything enabled when there are none named.
 ///
 /// The disk summary comes with its slow parts (iCloud, installed apps) only for
 /// a full scan. A machine whose disk cannot be read is still scanned.
-pub fn scan(config: &Config, categories: Option<&[Category]>, show_progress: bool) -> ScanResult {
+///
+/// Growth is told since `since`, and the result becomes part of the history.
+pub fn scan(
+    config: &Config,
+    categories: Option<&[Category]>,
+    since: Option<SystemTime>,
+    show_progress: bool,
+) -> ScanResult {
     configure_thread_pool(config);
     let progress = Arc::new(ScanProgress::new());
     let display = show_progress.then(|| {
@@ -130,6 +150,7 @@ pub fn scan(config: &Config, categories: Option<&[Category]>, show_progress: boo
     result.scan_duration_secs = Some(start.elapsed().as_secs_f64());
     result.disk_info = disk_info.ok();
     result.scanned_at = Some(scanned_at);
+    remember(&mut result, categories, since);
 
     if let Some((spinner, ticker)) = display {
         let _ = ticker.join();
