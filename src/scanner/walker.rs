@@ -131,6 +131,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_directory_that_just_changed_is_not_settled() {
+        let now = SystemTime::now();
+        assert!(is_settled(now - SETTLES_IN));
+        assert!(!is_settled(now + Duration::from_secs(60)), "just now");
+    }
+
+    #[test]
     fn a_change_deep_inside_is_the_newest_and_memory_agrees() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let deep = tmp.path().join("a/b");

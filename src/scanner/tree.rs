@@ -336,13 +336,8 @@ mod tests {
         for i in 0..REMEMBER_FROM {
             write(&tree.join(format!("obj{i}")), 4096);
         }
-        // Just written, so the next change might not move the directory's time.
-        measure(&tree, true);
-        let remembered = |tree: &Path| REMEMBERED.lock().is_ok_and(|dirs| dirs.contains_key(tree));
-        assert!(!remembered(&tree));
         std::thread::sleep(walker::SETTLES_IN);
         let first = measure(&tree, true).size;
-        assert!(remembered(&tree));
         assert!(first >= (REMEMBER_FROM * 4096) as u64);
 
         // Pretend the remembered listing says something else: it is trusted

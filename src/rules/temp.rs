@@ -823,14 +823,7 @@ mod tests {
         assert!(surveyor.offers_in(&here(tmp.path())).is_empty());
 
         drop(listener);
-        // Another test starting a process holds a copy until that has begun.
-        let socket = tmp.path().join("d/ipc.sock");
-        for _ in 0..200 {
-            if sys::nothing_listens(&socket) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        sys::wait_until_silent(&tmp.path().join("d/ipc.sock"));
         let nothing = OpenFiles::default();
         surveyor.open = Some(&nothing);
         assert_eq!(

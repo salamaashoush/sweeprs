@@ -174,6 +174,20 @@ pub fn is_in_use_error(error: &io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
 }
 
+/// Wait until nothing listens on the socket at `path`.
+///
+/// A test that starts a process passes on every open socket of the others for
+/// the moment before the new program begins.
+#[cfg(all(test, unix))]
+pub fn wait_until_silent(path: &Path) {
+    for _ in 0..400 {
+        if nothing_listens(path) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

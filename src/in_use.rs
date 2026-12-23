@@ -333,6 +333,7 @@ mod tests {
         let open = OpenFiles::snapshot().expect("snapshot");
         assert!(!socket_is_dead(&path, Some(&open)));
         drop(listener);
+        crate::sys::wait_until_silent(&path);
         assert!(socket_is_dead(&path, Some(&OpenFiles::default())));
         assert!(!socket_is_dead(&path, None), "unknown is not dead");
     }
