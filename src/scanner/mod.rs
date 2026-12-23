@@ -110,12 +110,14 @@ fn with_disk_info<T: Send>(
     })
 }
 
-/// Tell how `result` differs from earlier scans, and keep it for later ones.
-pub fn remember(
+/// Tell whose everything in `result` is and how it differs from earlier scans,
+/// and keep it for later ones.
+pub fn conclude(
     result: &mut ScanResult,
     categories: Option<&[Category]>,
     since: Option<SystemTime>,
 ) {
+    crate::rules::timed_phase("owners", || crate::owners::assign(&mut result.entries));
     if let Some(mut history) = History::open() {
         history.compare(result, since);
         history.record(result, categories);
@@ -150,7 +152,7 @@ pub fn scan(
     result.scan_duration_secs = Some(start.elapsed().as_secs_f64());
     result.disk_info = disk_info.ok();
     result.scanned_at = Some(scanned_at);
-    remember(&mut result, categories, since);
+    conclude(&mut result, categories, since);
 
     if let Some((spinner, ticker)) = display {
         let _ = ticker.join();

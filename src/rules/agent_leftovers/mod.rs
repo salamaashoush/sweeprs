@@ -39,22 +39,26 @@ pub use agents::Agent;
 const QUIET_FOR: Duration = Duration::from_hours(1);
 /// Birth times and record timestamps come from different clocks' rounding.
 const CLOCK_SLACK_SECS: u64 = 120;
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize, Clone)]
-struct Session {
-    agent: Agent,
-    id: String,
-    title: Option<String>,
+pub struct Session {
+    pub agent: Agent,
+    pub id: String,
+    pub title: Option<String>,
     /// Seconds since the epoch at which the session last did anything.
-    last_active: u64,
+    pub last_active: u64,
+    /// Where it was started.
+    pub cwd: Option<PathBuf>,
+    /// Scratch directories its record speaks of, and how often.
+    pub scratch: Vec<(PathBuf, u64)>,
     /// Directories in a disposable location the session created things in.
-    created: Vec<Created>,
+    pub created: Vec<Created>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-struct Created {
-    path: PathBuf,
+pub struct Created {
+    pub path: PathBuf,
     at: u64,
 }
 
@@ -100,6 +104,11 @@ pub fn session_leftovers(session_id: &str) -> Vec<ScannedEntry> {
         .filter(|s| s.id == session_id)
         .collect();
     leftovers(&sessions, &bases, secs(SystemTime::now()), Duration::ZERO)
+}
+
+/// Every session any agent has a record of.
+pub fn sessions() -> Vec<Session> {
+    load_sessions(&disposable_bases())
 }
 
 fn secs(time: SystemTime) -> u64 {
@@ -260,7 +269,7 @@ fn load_sessions(bases: &[PathBuf]) -> Vec<Session> {
         };
         if let (Some(parent), Ok(json)) = (cache_file.parent(), serde_json::to_vec(&cache)) {
             let _ = std::fs::create_dir_all(parent);
-            let _ = std::fs::write(&cache_file, json);
+            let _ = crate::util::write_atomic(&cache_file, &json);
         }
     }
     sessions
@@ -276,6 +285,8 @@ mod tests {
             id: "s".to_owned(),
             title: Some(title.to_owned()),
             last_active,
+            cwd: None,
+            scratch: Vec::new(),
             created: created
                 .iter()
                 .map(|(path, at)| Created {

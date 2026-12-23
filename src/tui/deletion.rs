@@ -265,6 +265,8 @@ mod tests {
             description: String::new(),
             item_count: None,
             growth: None,
+            owner: crate::owners::Owner::default(),
+            in_use: 0,
         }
     }
 

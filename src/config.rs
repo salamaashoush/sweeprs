@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::limits::Limit;
 use crate::scanner::entry::{Category, SafetyLevel};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -12,6 +13,8 @@ pub struct Config {
     pub scan: ScanConfig,
     pub categories: CategoriesConfig,
     pub monitor: MonitorConfig,
+    /// Sizes at which one project, agent or session is worth a warning.
+    pub limits: Vec<Limit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

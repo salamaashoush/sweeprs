@@ -65,6 +65,8 @@ impl CleanupRule for EmptyDirsRule {
                     description: format!("{count} empty directories in {project}"),
                     item_count: Some(count),
                     growth: None,
+                    owner: crate::owners::Owner::default(),
+                    in_use: 0,
                 })
             })
             .collect()

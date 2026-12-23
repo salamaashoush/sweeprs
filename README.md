@@ -33,6 +33,8 @@ safely with dry-run by default.
 - **Parallel scanning** -- rayon-powered concurrent rule execution; run `sweeprs scan` with `SWEEPRS_PROFILE=1` to print per-rule timings, slowest first
 - **Platform optimized** -- uses native OS primitives for fast scanning on each platform
 - **What grew** -- every scan is compared with a week ago, or with any moment you name (`sweeprs scan --since 3d`); in the TUI, `s` puts what grew first
+- **Whose it is** -- `--by project`, `--by agent` and `--by session` divide any listing or clean by owner; worktrees count towards their repository, and scratch directories towards the agent session that uses them. In the TUI, `b` goes round
+- **Limits** -- `[[limits]]` in the config warns when a project, agent or session holds too much, counting what it is using right now
 - **Quick rescans (macOS)** -- what a scan learns about a directory is used again until the system's own change log shows something in it changed; no background process is needed
 - **Confirms what it deletes** -- items with no other copy are named one by one and need the word `delete`; anything offered for being idle or unique that changed since it was listed is kept
 - **Streaming results** -- TUI updates as each rule completes, no waiting for full scan
@@ -582,6 +584,18 @@ critical_threshold_percent = 90 # Critical alert at this %
 auto_clean = true               # Delete Safe items when the warning threshold is passed
 ```
 
+### Limits
+
+```toml
+[[limits]]
+per = "session"   # project, agent, session or category
+size = "20G"
+```
+
+A scan names every owner over a limit, and the monitor sends a notification.
+What is in use counts too: a session that is still running is usually the one
+filling the disk. With a limit set, the monitor scans every time it polls.
+
 ### Your Own Cache Rules
 
 The caches sweeprs knows by name are data, not code. To add one, put a `.toml`
@@ -679,6 +693,8 @@ src/
   in_use.rs          Which files, sockets and directories programs are using
   virtual_entry.rs   Entries that stand for a command, such as `docker:Images`
   history.rs         How large everything was at earlier scans
+  owners.rs          The project and agent session something belongs to
+  limits.rs          Owners that hold more than the config allows
   store.rs           Opening the SQLite databases
   filter.rs          Globs, sizes and excludes
   config.rs          TOML configuration with camelCase alias support

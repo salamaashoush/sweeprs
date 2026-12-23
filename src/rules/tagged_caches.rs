@@ -92,6 +92,8 @@ impl CleanupRule for TaggedCachesRule {
                     safety: SafetyLevel::Caution,
                     item_count: Some(count),
                     growth: None,
+                    owner: crate::owners::Owner::default(),
+                    in_use: 0,
                 })
             })
             .collect()
